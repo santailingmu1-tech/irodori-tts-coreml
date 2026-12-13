@@ -108,8 +108,10 @@ final class TrialViewModel: ObservableObject {
     @Published var queueURLString = ""
     @Published var queueToken = ""
     @Published private(set) var queueStatus: String?
+    @Published private(set) var queueLastItemCreatedAt: Date?
     @Published private(set) var queueLastFetchAt: Date?
     @Published private(set) var queueLastSynthAt: Date?
+    @Published private(set) var queueLastSynthSeconds: Double?
     @Published private(set) var queueLastPlayAt: Date?
     private var queueTask: Task<Void, Never>?
     private var queueForeground = true
@@ -605,12 +607,27 @@ final class TrialViewModel: ObservableObject {
         #endif
         queueTask = Task { [weak self] in
             var emptyStreak = 0
+            var burstUntil = ContinuousClock.now
             while !Task.isCancelled {
                 let took = await self?.pollQueueOnce() ?? false
-                emptyStreak = took ? 0 : emptyStreak + 1
-                // Chat lines arrive in bursts; back off while the queue stays
-                // empty so an idle foreground app does not poll at full rate.
-                let interval: Duration = emptyStreak >= 10 ? .seconds(15) : .seconds(3)
+                if took {
+                    emptyStreak = 0
+                    // Burst mode: right after a line arrives, the
+                    // conversation is likely to continue, so poll fast
+                    // for 45 seconds to cut the wait for the next line.
+                    // Each new line extends the window.
+                    burstUntil = ContinuousClock.now + .seconds(45)
+                } else {
+                    emptyStreak += 1
+                }
+                // Outside the burst window, back off while the queue
+                // stays empty so an idle app does not poll at full rate.
+                let interval: Duration
+                if ContinuousClock.now < burstUntil {
+                    interval = .seconds(1.5)
+                } else {
+                    interval = emptyStreak >= 10 ? .seconds(15) : .seconds(3)
+                }
                 try? await Task.sleep(for: interval)
             }
         }
@@ -694,7 +711,21 @@ final class TrialViewModel: ObservableObject {
         }
     }
 
+    /// The Worker stamps each item with an ISO 8601 `created_at`; that is
+    /// the moment the line was posted, the first of the four latency
+    /// timestamps shown in the auto-receive status.
+    private static func parseQueueTimestamp(_ string: String?) -> Date? {
+        guard let string else { return nil }
+        let withFraction = ISO8601DateFormatter()
+        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = withFraction.date(from: string) { return date }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: string)
+    }
+
     private func processQueueItem(_ item: VoiceQueueClient.Item, client: VoiceQueueClient) async {
+        queueLastItemCreatedAt = Self.parseQueueTimestamp(item.created_at)
         let attempts = queueAttempts(for: item.id) + 1
         setQueueAttempts(attempts, for: item.id)
         if attempts > 3 {
@@ -710,9 +741,14 @@ final class TrialViewModel: ObservableObject {
         do {
             let request = try makeRequest(text: item.text, style: item.style ?? style,
                                           seed: seed, reference: selectedReference)
+            // Synthesis time is recorded on its own: in the background
+            // iOS may deny GPU work to CoreML, which shows up here as a
+            // synthesis that takes far longer than in the foreground.
+            let synthStartedAt = Date()
             let result = try await engine.synthesize(request)
-            let clip = try await saveClip(result, style: request.style, previous: currentClip?.url)
             queueLastSynthAt = Date()
+            queueLastSynthSeconds = queueLastSynthAt.timeIntervalSince(synthStartedAt)
+            let clip = try await saveClip(result, style: request.style, previous: currentClip?.url)
             currentClip = clip
             metrics = result.metrics
             history.record(rtf: result.metrics.rtf, total: result.metrics.totalRTF)

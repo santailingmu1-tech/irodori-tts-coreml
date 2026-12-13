@@ -331,6 +331,12 @@ private struct VoiceQueueSettingsView: View {
             if let status = model.queueStatus {
                 Section("状態") {
                     Text(status).font(.footnote).foregroundStyle(.secondary)
+                    if let created = model.queueLastItemCreatedAt {
+                        LabeledContent("最終投入") {
+                            Text(created, format: .dateTime.hour().minute().second())
+                        }
+                        .font(.footnote)
+                    }
                     if let fetched = model.queueLastFetchAt {
                         LabeledContent("最終取得") {
                             Text(fetched, format: .dateTime.hour().minute().second())
@@ -340,6 +346,12 @@ private struct VoiceQueueSettingsView: View {
                     if let synthesized = model.queueLastSynthAt {
                         LabeledContent("最終合成完了") {
                             Text(synthesized, format: .dateTime.hour().minute().second())
+                        }
+                        .font(.footnote)
+                    }
+                    if let seconds = model.queueLastSynthSeconds {
+                        LabeledContent("最終合成所要") {
+                            Text(String(format: "%.1f秒", seconds))
                         }
                         .font(.footnote)
                     }
