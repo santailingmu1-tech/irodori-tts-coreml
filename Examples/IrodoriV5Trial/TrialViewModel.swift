@@ -860,8 +860,9 @@ final class TrialViewModel: ObservableObject {
             // synthesis that takes far longer than in the foreground.
             let synthStartedAt = Date()
             let result = try await engine.synthesize(request)
-            queueLastSynthAt = Date()
-            queueLastSynthSeconds = queueLastSynthAt.timeIntervalSince(synthStartedAt)
+            let synthFinishedAt = Date()
+            queueLastSynthAt = synthFinishedAt
+            queueLastSynthSeconds = synthFinishedAt.timeIntervalSince(synthStartedAt)
             let clip = try await saveClip(result, style: request.style, previous: currentClip?.url)
             currentClip = clip
             metrics = result.metrics
