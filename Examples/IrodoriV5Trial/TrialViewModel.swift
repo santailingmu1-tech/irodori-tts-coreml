@@ -125,9 +125,12 @@ final class TrialViewModel: ObservableObject {
     private var queueTask: Task<Void, Never>?
     private var queueForeground = true
     private var queueProcessing = false
+    @Published private(set) var queueEventLogText = ""
     #if os(iOS)
     private var keepAlivePlayer: AVAudioPlayer?
     private var interruptionObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
+    private var mediaResetObserver: NSObjectProtocol?
     #endif
 
     private let documents: URL
@@ -155,6 +158,15 @@ final class TrialViewModel: ObservableObject {
         queueEnabled = UserDefaults.standard.bool(forKey: "voiceQueueEnabled")
         queueURLString = UserDefaults.standard.string(forKey: "voiceQueueURL") ?? VoiceQueueClient.defaultURL
         queueToken = VoiceQueueKeychain.load() ?? ""
+        restoreQueueEventLog()
+        logQueueEvent("LIFE", "アプリ起動")
+        #if os(iOS)
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.logQueueEvent("LIFE", "willTerminate通知") }
+        }
+        #endif
         updateQueuePolling()
     }
 
@@ -500,6 +512,47 @@ final class TrialViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Voice queue event log (on-device diagnostics)
+
+    /// Timestamped event log for the auto-receive path, persisted on
+    /// the device so it survives the app being killed: lifecycle
+    /// transitions, keep-alive start/stop/interruption/recovery,
+    /// WebSocket state, queue fetches, synthesis and playback. A
+    /// suspended or killed app cannot log its own suspension, so the
+    /// evidence is the gap: the last entry before a long silence, and
+    /// whether the next entry is a resume or a fresh app launch.
+    private static let queueEventLogKey = "voiceQueueEventLogV1"
+    private static let queueEventLogLimit = 400
+
+    private static let queueEventTimestamp: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "MM-dd HH:mm:ss.SSS"
+        return formatter
+    }()
+
+    func logQueueEvent(_ category: String, _ message: String) {
+        let line = "\(Self.queueEventTimestamp.string(from: Date())) [\(category)] \(message)"
+        var lines = UserDefaults.standard.stringArray(forKey: Self.queueEventLogKey) ?? []
+        lines.append(line)
+        if lines.count > Self.queueEventLogLimit {
+            lines.removeFirst(lines.count - Self.queueEventLogLimit)
+        }
+        UserDefaults.standard.set(lines, forKey: Self.queueEventLogKey)
+        queueEventLogText = lines.joined(separator: "\n")
+    }
+
+    func clearQueueEventLog() {
+        UserDefaults.standard.removeObject(forKey: Self.queueEventLogKey)
+        queueEventLogText = ""
+        logQueueEvent("LOG", "ログをクリア")
+    }
+
+    private func restoreQueueEventLog() {
+        let lines = UserDefaults.standard.stringArray(forKey: Self.queueEventLogKey) ?? []
+        queueEventLogText = lines.joined(separator: "\n")
+    }
+
     // MARK: - Voice queue (auto receive)
 
     func saveQueueSettings() {
@@ -510,6 +563,9 @@ final class TrialViewModel: ObservableObject {
     }
 
     func setQueueForeground(_ active: Bool) {
+        if queueForeground != active {
+            logQueueEvent("LIFE", active ? "フォアグラウンドへ" : "バックグラウンドへ")
+        }
         queueForeground = active
         applyQueueIdleTimer()
     }
@@ -532,6 +588,8 @@ final class TrialViewModel: ObservableObject {
     /// stops the moment it is turned off.
     private func startQueueKeepAlive() {
         observeAudioInterruption()
+        observeAudioRouteChange()
+        observeMediaServicesReset()
         guard keepAlivePlayer == nil else { return }
         do {
             let session = AVAudioSession.sharedInstance()
@@ -539,17 +597,65 @@ final class TrialViewModel: ObservableObject {
             try session.setActive(true)
             let silent = try AVAudioPlayer(data: Self.silentWAVData)
             silent.numberOfLoops = -1
-            guard silent.play() else { return }
+            guard silent.play() else {
+                logQueueEvent("KA", "キープアライブ開始失敗 (play() が false)")
+                return
+            }
             keepAlivePlayer = silent
+            logQueueEvent("KA", "キープアライブ開始 (\(Self.audioSessionSummary()))")
         } catch {
+            logQueueEvent("KA", "キープアライブ開始失敗 (\(error.localizedDescription))")
             // Best effort: without the keep-alive the app still polls
             // whenever it is in the foreground.
         }
     }
 
     private func stopQueueKeepAlive() {
+        if keepAlivePlayer != nil { logQueueEvent("KA", "キープアライブ停止") }
         keepAlivePlayer?.stop()
         keepAlivePlayer = nil
+    }
+
+    /// Compact snapshot of the shared audio session, recorded at the
+    /// moments that matter (keep-alive start, interruptions, route
+    /// changes) so a log reader can see what the session looked like.
+    private static func audioSessionSummary() -> String {
+        let session = AVAudioSession.sharedInstance()
+        let outputs = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+        return "cat=\(session.category.rawValue) mode=\(session.mode.rawValue) out=\(outputs) other=\(session.isOtherAudioPlaying)"
+    }
+
+    private func observeAudioRouteChange() {
+        guard routeChangeObserver == nil else { return }
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue ?? 0
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.logQueueEvent("SESS", "経路変更 (reason=\(reason)) (\(Self.audioSessionSummary()))")
+                // A route change can pause the keep-alive player
+                // (e.g. headphones unplugged); revive it right away.
+                self.ensureQueueKeepAlive()
+            }
+        }
+    }
+
+    private func observeMediaServicesReset() {
+        guard mediaResetObserver == nil else { return }
+        mediaResetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.logQueueEvent("SESS", "メディアサービスのリセット通知")
+                self.ensureQueueKeepAlive()
+            }
+        }
     }
 
     /// The system can pause the keep-alive player in ways whose
@@ -563,6 +669,7 @@ final class TrialViewModel: ObservableObject {
     private func ensureQueueKeepAlive() {
         guard queueEnabled else { return }
         if let keepAlivePlayer, keepAlivePlayer.isPlaying { return }
+        logQueueEvent("KA", "キープアライブ停止を検出、再開する")
         keepAlivePlayer?.stop()
         keepAlivePlayer = nil
         startQueueKeepAlive()
@@ -583,15 +690,25 @@ final class TrialViewModel: ObservableObject {
             queue: .main
         ) { [weak self] note in
             guard let number = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber,
-                  let type = AVAudioSession.InterruptionType(rawValue: number.uintValue),
-                  type == .ended else { return }
+                  let type = AVAudioSession.InterruptionType(rawValue: number.uintValue) else { return }
+            let optionsRaw = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? NSNumber)?.uintValue ?? 0
             Task { @MainActor [weak self] in
-                guard let self, self.queueEnabled else { return }
-                self.keepAlivePlayer?.stop()
-                self.keepAlivePlayer = nil
-                self.startQueueKeepAlive()
-                if !self.queueProcessing, self.player?.isPlaying != true {
-                    self.queueStatus = "自動受信：音声の割り込みから復帰しました。"
+                guard let self else { return }
+                switch type {
+                case .began:
+                    self.logQueueEvent("SESS", "割り込み開始 (\(Self.audioSessionSummary()))")
+                case .ended:
+                    let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume)
+                    self.logQueueEvent("SESS", "割り込み終了 (shouldResume=\(shouldResume))")
+                    guard self.queueEnabled else { return }
+                    self.keepAlivePlayer?.stop()
+                    self.keepAlivePlayer = nil
+                    self.startQueueKeepAlive()
+                    if !self.queueProcessing, self.player?.isPlaying != true {
+                        self.queueStatus = "自動受信：音声の割り込みから復帰しました。"
+                    }
+                @unknown default:
+                    break
                 }
             }
         }
@@ -643,6 +760,7 @@ final class TrialViewModel: ObservableObject {
         guard client.isConfigured, let request = client.makeWebSocketRequest() else { return }
         let task = URLSession.shared.webSocketTask(with: request)
         wsTask = task
+        logQueueEvent("WS", "接続開始")
         task.resume()
         // The Worker answers an application-level "ping" with "pong";
         // the first reply also proves the handshake really completed.
@@ -666,13 +784,16 @@ final class TrialViewModel: ObservableObject {
                 if !queueWSLive {
                     queueWSLive = true
                     wsReconnectDelaySeconds = 1
+                    logQueueEvent("WS", "接続がライブになった")
+                } else {
+                    logQueueEvent("WS", "プッシュ受信")
                 }
                 // Any push means new items are waiting. Fetch and process
                 // through the normal path, which also resynchronises the
                 // queue after a reconnect.
                 Task { [weak self] in _ = await self?.pollQueueOnce() }
             } catch {
-                queueWebSocketDisconnected(task)
+                queueWebSocketDisconnected(task, reason: "受信エラー: \(error.localizedDescription)")
                 return
             }
         }
@@ -681,12 +802,14 @@ final class TrialViewModel: ObservableObject {
     private func pingQueueWebSocket(_ task: URLSessionWebSocketTask) {
         guard wsTask === task else { return }
         task.sendPing { [weak self] error in
-            guard error != nil else { return }
-            Task { @MainActor [weak self] in self?.queueWebSocketDisconnected(task) }
+            guard let error else { return }
+            Task { @MainActor [weak self] in
+                self?.queueWebSocketDisconnected(task, reason: "ping失敗: \(error.localizedDescription)")
+            }
         }
     }
 
-    private func queueWebSocketDisconnected(_ task: URLSessionWebSocketTask) {
+    private func queueWebSocketDisconnected(_ task: URLSessionWebSocketTask, reason: String? = nil) {
         guard wsTask === task else { return }
         wsTask = nil
         queueWSLive = false
@@ -700,6 +823,7 @@ final class TrialViewModel: ObservableObject {
         // at its normal burst/backoff rate as the fallback transport.
         guard queueEnabled, wsReconnectTask == nil else { return }
         let delay = wsReconnectDelaySeconds
+        logQueueEvent("WS", "切断\(reason.map { " (\($0))" } ?? "")、\(Int(delay))秒後に再接続")
         wsReconnectDelaySeconds = min(wsReconnectDelaySeconds * 2, 30)
         wsReconnectTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
@@ -711,6 +835,7 @@ final class TrialViewModel: ObservableObject {
     private func finishQueueWebSocketReconnect() async {
         wsReconnectTask = nil
         guard queueEnabled else { return }
+        logQueueEvent("WS", "再接続を試行")
         connectQueueWebSocket()
         _ = await pollQueueOnce()
     }
@@ -742,6 +867,7 @@ final class TrialViewModel: ObservableObject {
         #if os(iOS)
         startQueueKeepAlive()
         #endif
+        logQueueEvent("QUEUE", "自動受信ON（ポーリング開始）")
         startQueueWebSocket()
         queueTask = Task { [weak self] in
             var emptyStreak = 0
@@ -835,6 +961,7 @@ final class TrialViewModel: ObservableObject {
         do {
             let items = try await client.fetchPending()
             queueLastFetchAt = Date()
+            if !items.isEmpty { logQueueEvent("QUEUE", "取得: 未処理 \(items.count) 件") }
             // Items this device already consumed can still be listed when an
             // earlier ack did not reach the server; ack them again (the ack
             // is idempotent) and never play them twice.
@@ -853,6 +980,7 @@ final class TrialViewModel: ObservableObject {
             return true
         } catch {
             queueStatus = "自動受信：取得に失敗しました（\(error.localizedDescription)）"
+            logQueueEvent("QUEUE", "取得失敗 (\(error.localizedDescription))")
             return false
         }
     }
@@ -884,6 +1012,7 @@ final class TrialViewModel: ObservableObject {
         }
         activity = "自動受信を合成中…"
         status = nil
+        logQueueEvent("SYNTH", "合成開始 (id=\(item.id.prefix(8)) \(item.text.count)文字)")
         do {
             let request = try makeRequest(text: item.text, style: item.style ?? style,
                                           seed: seed, reference: selectedReference)
@@ -895,6 +1024,7 @@ final class TrialViewModel: ObservableObject {
             let synthFinishedAt = Date()
             queueLastSynthAt = synthFinishedAt
             queueLastSynthSeconds = synthFinishedAt.timeIntervalSince(synthStartedAt)
+            logQueueEvent("SYNTH", "合成完了 (\(String(format: "%.1f", synthFinishedAt.timeIntervalSince(synthStartedAt)))秒)")
             let clip = try await saveClip(result, style: request.style, previous: currentClip?.url)
             currentClip = clip
             metrics = result.metrics
@@ -907,6 +1037,7 @@ final class TrialViewModel: ObservableObject {
             // this ack does not reach the server.
             markQueueProcessed(item.id)
             try? await client.ack(id: item.id)
+            logQueueEvent("PLAY", "再生開始")
             play(clip.url)
             queueLastPlayAt = Date()
             queueStatus = "自動受信：読み上げ中…"
@@ -914,9 +1045,11 @@ final class TrialViewModel: ObservableObject {
                 if player?.isPlaying != true { break }
                 try? await Task.sleep(for: .milliseconds(500))
             }
+            logQueueEvent("PLAY", player?.isPlaying == true ? "再生が10分を超えて継続中" : "再生終了")
             if queueStatus == "自動受信：読み上げ中…" { queueStatus = "自動受信：待機中" }
         } catch {
             activity = nil
+            logQueueEvent("SYNTH", "合成失敗 (\(attempts)回目: \(error.localizedDescription))")
             if attempts >= 3 {
                 markQueueProcessed(item.id)
                 try? await client.ack(id: item.id)

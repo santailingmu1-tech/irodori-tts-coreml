@@ -2,6 +2,9 @@ import IrodoriTTSV5
 import Combine
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(iOS)
+import UIKit
+#endif
 
 private let indigo = Color(red: 0.29, green: 0.26, blue: 0.66)
 private let lightIndigo = Color(red: 0.69, green: 0.69, blue: 1.0)
@@ -366,6 +369,21 @@ private struct VoiceQueueSettingsView: View {
                     }
                     .font(.footnote)
                 }
+            }
+            Section {
+                Text(model.queueEventLogText.isEmpty ? "（まだ記録がありません）" : model.queueEventLogText)
+                    .font(.system(.caption2, design: .monospaced))
+                    .textSelection(.enabled)
+                Button("ログをコピー") {
+                    #if os(iOS)
+                    UIPasteboard.general.string = model.queueEventLogText
+                    #endif
+                }
+                Button("ログをクリア", role: .destructive) { model.clearQueueEventLog() }
+            } header: {
+                Text("イベントログ（診断用）")
+            } footer: {
+                Text("裏で何が起きたかを時刻つきで端末内に記録します（直近400件）。アプリが止められた場合は記録できないため、最後の記録と次の「アプリ起動」の間の空白が手がかりになります。")
             }
         }
         #if os(macOS)
