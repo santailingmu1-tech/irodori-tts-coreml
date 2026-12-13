@@ -7,28 +7,28 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		AA00000000000000000000B1 /* TeteTalkRecorderApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA00000000000000000000F1 /* TeteTalkRecorderApp.swift */; };
-		AA00000000000000000000B2 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA00000000000000000000F2 /* ContentView.swift */; };
-		AA00000000000000000000B3 /* RecorderEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA00000000000000000000F3 /* RecorderEngine.swift */; };
-		AA00000000000000000000B4 /* Uploader.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA00000000000000000000F4 /* Uploader.swift */; };
-		AA00000000000000000000B5 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA00000000000000000000F5 /* KeychainStore.swift */; };
-		AA00000000000000000000B6 /* AppSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA00000000000000000000F6 /* AppSettings.swift */; };
-		AA00000000000000000000B7 /* RecordIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA00000000000000000000F7 /* RecordIntent.swift */; };
+		AA11000000000000000000B1 /* TeteTalkRecorderApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11000000000000000000F1 /* TeteTalkRecorderApp.swift */; };
+		AA11000000000000000000B2 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11000000000000000000F2 /* ContentView.swift */; };
+		AA11000000000000000000B3 /* RecorderEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11000000000000000000F3 /* RecorderEngine.swift */; };
+		AA11000000000000000000B4 /* Uploader.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11000000000000000000F4 /* Uploader.swift */; };
+		AA11000000000000000000B5 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11000000000000000000F5 /* KeychainStore.swift */; };
+		AA11000000000000000000B6 /* AppSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11000000000000000000F6 /* AppSettings.swift */; };
+		AA11000000000000000000B7 /* RecordIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11000000000000000000F7 /* RecordIntent.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
-		AA00000000000000000000F1 /* TeteTalkRecorderApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeteTalkRecorderApp.swift; sourceTree = "<group>"; };
-		AA00000000000000000000F2 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
-		AA00000000000000000000F3 /* RecorderEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecorderEngine.swift; sourceTree = "<group>"; };
-		AA00000000000000000000F4 /* Uploader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Uploader.swift; sourceTree = "<group>"; };
-		AA00000000000000000000F5 /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
-		AA00000000000000000000F6 /* AppSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettings.swift; sourceTree = "<group>"; };
-		AA00000000000000000000F7 /* RecordIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordIntent.swift; sourceTree = "<group>"; };
-		AA00000000000000000000F8 /* TeteTalkRecorder.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TeteTalkRecorder.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA11000000000000000000F1 /* TeteTalkRecorderApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeteTalkRecorderApp.swift; sourceTree = "<group>"; };
+		AA11000000000000000000F2 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		AA11000000000000000000F3 /* RecorderEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecorderEngine.swift; sourceTree = "<group>"; };
+		AA11000000000000000000F4 /* Uploader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Uploader.swift; sourceTree = "<group>"; };
+		AA11000000000000000000F5 /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
+		AA11000000000000000000F6 /* AppSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettings.swift; sourceTree = "<group>"; };
+		AA11000000000000000000F7 /* RecordIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordIntent.swift; sourceTree = "<group>"; };
+		AA11000000000000000000F8 /* TeteTalkRecorder.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TeteTalkRecorder.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
-		AA00000000000000000000P2 /* Frameworks */ = {
+		AA11000000000000000000A2 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -38,32 +38,32 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
-		AA00000000000000000000G0 = {
+		AA11000000000000000000D0 = {
 			isa = PBXGroup;
 			children = (
-				AA00000000000000000000G1 /* TeteTalkRecorder */,
-				AA00000000000000000000G2 /* Products */,
+				AA11000000000000000000D1 /* TeteTalkRecorder */,
+				AA11000000000000000000D2 /* Products */,
 			);
 			sourceTree = "<group>";
 		};
-		AA00000000000000000000G1 /* TeteTalkRecorder */ = {
+		AA11000000000000000000D1 /* TeteTalkRecorder */ = {
 			isa = PBXGroup;
 			children = (
-				AA00000000000000000000F1 /* TeteTalkRecorderApp.swift */,
-				AA00000000000000000000F2 /* ContentView.swift */,
-				AA00000000000000000000F3 /* RecorderEngine.swift */,
-				AA00000000000000000000F4 /* Uploader.swift */,
-				AA00000000000000000000F5 /* KeychainStore.swift */,
-				AA00000000000000000000F6 /* AppSettings.swift */,
-				AA00000000000000000000F7 /* RecordIntent.swift */,
+				AA11000000000000000000F1 /* TeteTalkRecorderApp.swift */,
+				AA11000000000000000000F2 /* ContentView.swift */,
+				AA11000000000000000000F3 /* RecorderEngine.swift */,
+				AA11000000000000000000F4 /* Uploader.swift */,
+				AA11000000000000000000F5 /* KeychainStore.swift */,
+				AA11000000000000000000F6 /* AppSettings.swift */,
+				AA11000000000000000000F7 /* RecordIntent.swift */,
 			);
 			path = TeteTalkRecorder;
 			sourceTree = "<group>";
 		};
-		AA00000000000000000000G2 /* Products */ = {
+		AA11000000000000000000D2 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				AA00000000000000000000F8 /* TeteTalkRecorder.app */,
+				AA11000000000000000000F8 /* TeteTalkRecorder.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -71,13 +71,13 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-		AA00000000000000000000T1 /* TeteTalkRecorder */ = {
+		AA1100000000000000000011 /* TeteTalkRecorder */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = AA00000000000000000000L2 /* Build configuration list for PBXNativeTarget "TeteTalkRecorder" */;
+			buildConfigurationList = AA11000000000000000000E2 /* Build configuration list for PBXNativeTarget "TeteTalkRecorder" */;
 			buildPhases = (
-				AA00000000000000000000P1 /* Sources */,
-				AA00000000000000000000P2 /* Frameworks */,
-				AA00000000000000000000P3 /* Resources */,
+				AA11000000000000000000A1 /* Sources */,
+				AA11000000000000000000A2 /* Frameworks */,
+				AA11000000000000000000A3 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -85,25 +85,25 @@
 			);
 			name = TeteTalkRecorder;
 			productName = TeteTalkRecorder;
-			productReference = AA00000000000000000000F8 /* TeteTalkRecorder.app */;
+			productReference = AA11000000000000000000F8 /* TeteTalkRecorder.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
-		AA00000000000000000000J1 /* Project object */ = {
+		AA1100000000000000000021 /* Project object */ = {
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = 1;
 				LastSwiftUpdateCheck = 1500;
 				LastUpgradeCheck = 1500;
 				TargetAttributes = {
-					AA00000000000000000000T1 = {
+					AA1100000000000000000011 = {
 						CreatedOnToolsVersion = 15.0;
 					};
 				};
 			};
-			buildConfigurationList = AA00000000000000000000L1 /* Build configuration list for PBXProject "TeteTalkRecorder" */;
+			buildConfigurationList = AA11000000000000000000E1 /* Build configuration list for PBXProject "TeteTalkRecorder" */;
 			compatibilityVersion = "Xcode 14.0";
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
@@ -112,18 +112,18 @@
 				Base,
 				ja,
 			);
-			mainGroup = AA00000000000000000000G0;
-			productRefGroup = AA00000000000000000000G2 /* Products */;
+			mainGroup = AA11000000000000000000D0;
+			productRefGroup = AA11000000000000000000D2 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				AA00000000000000000000T1 /* TeteTalkRecorder */,
+				AA1100000000000000000011 /* TeteTalkRecorder */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		AA00000000000000000000P3 /* Resources */ = {
+		AA11000000000000000000A3 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -133,24 +133,24 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		AA00000000000000000000P1 /* Sources */ = {
+		AA11000000000000000000A1 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				AA00000000000000000000B1 /* TeteTalkRecorderApp.swift in Sources */,
-				AA00000000000000000000B2 /* ContentView.swift in Sources */,
-				AA00000000000000000000B3 /* RecorderEngine.swift in Sources */,
-				AA00000000000000000000B4 /* Uploader.swift in Sources */,
-				AA00000000000000000000B5 /* KeychainStore.swift in Sources */,
-				AA00000000000000000000B6 /* AppSettings.swift in Sources */,
-				AA00000000000000000000B7 /* RecordIntent.swift in Sources */,
+				AA11000000000000000000B1 /* TeteTalkRecorderApp.swift in Sources */,
+				AA11000000000000000000B2 /* ContentView.swift in Sources */,
+				AA11000000000000000000B3 /* RecorderEngine.swift in Sources */,
+				AA11000000000000000000B4 /* Uploader.swift in Sources */,
+				AA11000000000000000000B5 /* KeychainStore.swift in Sources */,
+				AA11000000000000000000B6 /* AppSettings.swift in Sources */,
+				AA11000000000000000000B7 /* RecordIntent.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCBuildConfiguration section */
-		AA00000000000000000000C1 /* Debug */ = {
+		AA11000000000000000000C1 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
@@ -169,7 +169,7 @@
 			};
 			name = Debug;
 		};
-		AA00000000000000000000C2 /* Release */ = {
+		AA11000000000000000000C2 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
@@ -188,7 +188,7 @@
 			};
 			name = Release;
 		};
-		AA00000000000000000000C3 /* Debug */ = {
+		AA11000000000000000000C3 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Manual;
@@ -213,7 +213,7 @@
 			};
 			name = Debug;
 		};
-		AA00000000000000000000C4 /* Release */ = {
+		AA11000000000000000000C4 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Manual;
@@ -241,25 +241,25 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		AA00000000000000000000L1 /* Build configuration list for PBXProject "TeteTalkRecorder" */ = {
+		AA11000000000000000000E1 /* Build configuration list for PBXProject "TeteTalkRecorder" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
-				AA00000000000000000000C1 /* Debug */,
-				AA00000000000000000000C2 /* Release */,
+				AA11000000000000000000C1 /* Debug */,
+				AA11000000000000000000C2 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		AA00000000000000000000L2 /* Build configuration list for PBXNativeTarget "TeteTalkRecorder" */ = {
+		AA11000000000000000000E2 /* Build configuration list for PBXNativeTarget "TeteTalkRecorder" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
-				AA00000000000000000000C3 /* Debug */,
-				AA00000000000000000000C4 /* Release */,
+				AA11000000000000000000C3 /* Debug */,
+				AA11000000000000000000C4 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
 	};
-	rootObject = AA00000000000000000000J1 /* Project object */;
+	rootObject = AA1100000000000000000021 /* Project object */;
 }
