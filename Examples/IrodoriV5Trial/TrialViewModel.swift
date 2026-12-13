@@ -139,6 +139,17 @@ final class TrialViewModel: ObservableObject {
     private var wsPingTask: Task<Void, Never>?
     private var wsReconnectTask: Task<Void, Never>?
     private var wsReconnectDelaySeconds = 1.0
+    /// Liveness bookkeeping for the WebSocket (measure4g).
+    /// `queueWSLive` alone proved too optimistic in the field: it
+    /// stays true while the app is suspended (nothing can clear it)
+    /// and while the socket is half-open, so the status could read
+    /// "WebSocket接続中" over a connection that would never deliver
+    /// again. The timestamps below give the watchdog and the
+    /// foreground resync something checkable instead: when the last
+    /// application-level "pong" actually came back.
+    private var wsConnectedAt: Date?
+    private var wsLastPongAt: Date?
+    private var lastWatchdogKARepairAt: Date?
     @Published private(set) var queueLastItemCreatedAt: Date?
     @Published private(set) var queueLastFetchAt: Date?
     @Published private(set) var queueLastSynthAt: Date?
@@ -209,7 +220,7 @@ final class TrialViewModel: ObservableObject {
         persistedGainOtherAudio = queueGainOtherAudio
         queueToken = VoiceQueueKeychain.load() ?? ""
         restoreQueueEventLog()
-        logQueueEvent("LIFE", "アプリ起動 boot_id=\(bootID.uuidString) pid=\(bootPID) build=measure4f")
+        logQueueEvent("LIFE", "アプリ起動 boot_id=\(bootID.uuidString) pid=\(bootPID) build=measure4g")
         #if os(iOS)
         NotificationCenter.default.addObserver(
             forName: UIApplication.willTerminateNotification, object: nil, queue: .main
@@ -1111,9 +1122,11 @@ final class TrialViewModel: ObservableObject {
             #endif
         }()
         let wsState = queueWSLive ? "live" : (wsTask != nil ? "connecting" : "down")
+        let pongText = wsPongAgeSeconds.map { " pongAge=\(Int($0))s" } ?? ""
         logQueueEvent("HB", "state=\(queueForeground ? "fg" : "bg") bgRemaining=\(remainingText) "
             + "footprint=\(Self.formatMB(IrodoriV5Memory.current())) avail=\(available > 0 ? Self.formatMB(UInt64(available)) : "?") "
-            + "ka=\(kaPlaying) ws=\(wsState)")
+            + "ka=\(kaPlaying) ws=\(wsState)\(pongText)")
+        runQueueWatchdog()
     }
 
     func clearQueueEventLog() {
@@ -1207,6 +1220,26 @@ final class TrialViewModel: ObservableObject {
         #if os(iOS)
         if active { endRecoveryBackgroundTask(reason: "前面復帰") }
         #endif
+        // measure4g: a foreground return is the owner's "it stopped,
+        // let me open it" moment, so make the recovery deterministic
+        // instead of leaving it to the next poll tick — which is up
+        // to 60 s away while the WS flag claims live, and the flag
+        // itself may be a leftover from before the suspension.
+        // Restart the keep-alive if it stopped, force the socket
+        // healthy (reconnect at once when it is down or its pong
+        // went silent across the suspension), and fetch immediately
+        // so lines posted while the app was frozen are picked up
+        // now rather than on the next cycle.
+        if active, queueEnabled {
+            #if os(iOS)
+            ensureQueueKeepAlive()
+            #endif
+            if wsTask == nil || wsLooksStale {
+                restartQueueWebSocketNow(reason: wsTask == nil ? "前面復帰 (WSなし)" : "前面復帰 (pong途絶)")
+            } else {
+                Task { [weak self] in _ = await self?.pollQueueOnce(route: "fg") }
+            }
+        }
     }
 
     /// While auto-receive is on and the app is in front, keep the screen
@@ -1751,6 +1784,8 @@ final class TrialViewModel: ObservableObject {
         guard client.isConfigured, let request = client.makeWebSocketRequest() else { return }
         let task = URLSession.shared.webSocketTask(with: request)
         wsTask = task
+        wsConnectedAt = Date()
+        wsLastPongAt = nil
         logQueueEvent("WS", "接続開始")
         task.resume()
         // The Worker answers an application-level "ping" with "pong";
@@ -1771,7 +1806,25 @@ final class TrialViewModel: ObservableObject {
     private func runQueueWebSocketReceive(_ task: URLSessionWebSocketTask) async {
         while !Task.isCancelled, wsTask === task {
             do {
-                _ = try await task.receive()
+                let message = try await task.receive()
+                // measure4g: the Worker's application-level "pong"
+                // is the only end-to-end liveness proof. Protocol
+                // pings are answered by the server runtime itself
+                // (the Durable Object hibernates between events), so
+                // a socket can look alive at the protocol level
+                // while no application message would ever get
+                // through. A pong therefore only refreshes the
+                // liveness timestamp — it is not a push and must not
+                // trigger a fetch.
+                if case .string(let text) = message, text == "pong" {
+                    wsLastPongAt = Date()
+                    if !queueWSLive {
+                        queueWSLive = true
+                        wsReconnectDelaySeconds = 1
+                        logQueueEvent("WS", "接続がライブになった")
+                    }
+                    continue
+                }
                 if !queueWSLive {
                     queueWSLive = true
                     wsReconnectDelaySeconds = 1
@@ -1792,6 +1845,13 @@ final class TrialViewModel: ObservableObject {
 
     private func pingQueueWebSocket(_ task: URLSessionWebSocketTask) {
         guard wsTask === task else { return }
+        // measure4g: alongside the protocol ping, send the
+        // application-level "ping" whose "pong" reply (handled in
+        // the receive loop) proves the whole path to the Durable
+        // Object still works. Send errors are ignored here: a dead
+        // socket is caught by the pong watchdog and by the receive
+        // loop's error path.
+        task.send(.string("ping")) { _ in }
         task.sendPing { [weak self] error in
             guard let error else { return }
             Task { @MainActor [weak self] in
@@ -1831,6 +1891,79 @@ final class TrialViewModel: ObservableObject {
         _ = await pollQueueOnce()
     }
 
+    /// Seconds without an application-level pong before the socket
+    /// is treated as stale (measure4g). Pings go out every 25 s, so
+    /// 75 s means three consecutive pongs missing — beyond that the
+    /// "WebSocket接続中" label would be a leftover, not a fact.
+    private static let wsPongStaleSeconds: TimeInterval = 75
+
+    private var wsPongAgeSeconds: TimeInterval? {
+        guard let reference = wsLastPongAt ?? wsConnectedAt else { return nil }
+        return Date().timeIntervalSince(reference)
+    }
+
+    private var wsLooksStale: Bool {
+        guard wsTask != nil, let age = wsPongAgeSeconds else { return false }
+        return age > Self.wsPongStaleSeconds
+    }
+
+    /// Drop the current socket (if any) and connect again right
+    /// away, skipping the backoff ladder (measure4g). Used when the
+    /// socket is provably stale and when the app returns to the
+    /// foreground: in both cases, waiting out a backoff — or
+    /// trusting a "live" flag set before a suspension — only delays
+    /// the resync the owner is waiting for. The cancelled socket's
+    /// receive loop exits through its guard (wsTask no longer
+    /// matches), so the normal disconnect path does not schedule a
+    /// second reconnect on top of this one.
+    private func restartQueueWebSocketNow(reason: String) {
+        wsReconnectTask?.cancel()
+        wsReconnectTask = nil
+        if let task = wsTask {
+            wsTask = nil
+            queueWSLive = false
+            wsReceiveTask?.cancel()
+            wsReceiveTask = nil
+            wsPingTask?.cancel()
+            wsPingTask = nil
+            task.cancel(with: .goingAway, reason: nil)
+        }
+        wsReconnectDelaySeconds = 1
+        logQueueEvent("WS", "即時再接続 (\(reason))")
+        connectQueueWebSocket()
+        Task { [weak self] in _ = await self?.pollQueueOnce() }
+    }
+
+    /// Self-repair pass run from the heartbeat (measure4g). The
+    /// heartbeat used to be observe-only: it logged ka=/ws= every
+    /// 20 s while a stopped keep-alive or a lost WebSocket sat
+    /// unrepaired until the next poll cycle — or, when the
+    /// reconnect task itself had been lost (a connect attempt that
+    /// returned without a socket and without scheduling anything),
+    /// indefinitely. Repairs are logged as [WD] so the field log
+    /// shows when the watchdog, not a push, brought reception back.
+    private func runQueueWatchdog() {
+        guard queueEnabled else { return }
+        #if os(iOS)
+        if keepAlivePlayer?.isPlaying != true, player?.isPlaying != true,
+           Date().timeIntervalSince(lastWatchdogKARepairAt ?? .distantPast) > 60 {
+            lastWatchdogKARepairAt = Date()
+            logQueueEvent("WD", "キープアライブ停止を検出、再開する")
+            ensureQueueKeepAlive()
+        }
+        #endif
+        if wsTask == nil {
+            if wsReconnectTask == nil {
+                logQueueEvent("WD", "WebSocket不在かつ再接続予定なし、接続する")
+                connectQueueWebSocket()
+            }
+        } else if wsLooksStale {
+            let age = Int(wsPongAgeSeconds ?? 0)
+            logQueueEvent("WD", "pong途絶 \(age)秒、staleとして強制再接続")
+            restartQueueWebSocketNow(reason: "pong途絶 \(age)秒")
+        }
+    }
+
     private func stopQueueWebSocket() {
         wsReconnectTask?.cancel()
         wsReconnectTask = nil
@@ -1840,6 +1973,8 @@ final class TrialViewModel: ObservableObject {
         wsPingTask = nil
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
+        wsConnectedAt = nil
+        wsLastPongAt = nil
         queueWSLive = false
         wsReconnectDelaySeconds = 1
     }
