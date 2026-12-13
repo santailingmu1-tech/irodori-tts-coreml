@@ -535,7 +535,7 @@ final class TrialViewModel: ObservableObject {
             player = audio
             playing = url
             #if os(iOS)
-            logQueueEvent("PLAY", "再生開始 \(attemptLabel) shape=\(shape.logName) 成功 (\(Self.audioSessionSummary()))")
+            logQueueEvent("PLAY", "再生開始 \(attemptLabel) shape=\(shape.logName) 成功 (\(Self.audioSessionSummary()) silenced=\(AVAudioSession.sharedInstance().secondaryAudioShouldBeSilenced))")
             #else
             logQueueEvent("PLAY", "再生開始 \(attemptLabel) shape=\(shape.logName) 成功")
             #endif
@@ -545,7 +545,7 @@ final class TrialViewModel: ObservableObject {
             // only the alert's localized text — the code of a failed
             // setActive decides which recovery can work at all.
             #if os(iOS)
-            logQueueEvent("PLAY", "再生開始 \(attemptLabel) shape=\(shape.logName) 失敗 (\(Self.describeError(error))) (\(Self.audioSessionSummary()))")
+            logQueueEvent("PLAY", "再生開始 \(attemptLabel) shape=\(shape.logName) 失敗 (\(Self.describeError(error))) (\(Self.audioSessionSummary()) silenced=\(AVAudioSession.sharedInstance().secondaryAudioShouldBeSilenced))")
             #else
             logQueueEvent("PLAY", "再生開始 \(attemptLabel) shape=\(shape.logName) 失敗 (\(Self.describeError(error)))")
             #endif
