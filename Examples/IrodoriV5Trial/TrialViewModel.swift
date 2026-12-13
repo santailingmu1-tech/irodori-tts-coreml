@@ -134,6 +134,10 @@ final class TrialViewModel: ObservableObject {
     private var heartbeatTask: Task<Void, Never>?
     #if os(iOS)
     private var keepAlivePlayer: AVAudioPlayer?
+    /// True while the shared session carries .duckOthers for an
+    /// audible line (see play(_:)); cleared when the plain category
+    /// is restored after the line ends.
+    private var audibleDuckApplied = false
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
     private var mediaResetObserver: NSObjectProtocol?
@@ -458,9 +462,16 @@ final class TrialViewModel: ObservableObject {
         stopPlayback()
         do {
             #if os(iOS)
+            // Audible lines duck other apps' audio instead of
+            // interrupting it: the other app (e.g. YouTube) keeps
+            // playing at reduced volume under the spoken line and
+            // comes back up when the line ends. Ducking applies to
+            // audible playback only; the keep-alive further below
+            // sets the plain category without options.
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .spokenAudio)
+            try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
             try session.setActive(true)
+            audibleDuckApplied = true
             #endif
             let audio = try AVAudioPlayer(contentsOf: url)
             guard audio.play() else { throw IrodoriV5Error.input("音声を再生できませんでした。") }
@@ -473,6 +484,30 @@ final class TrialViewModel: ObservableObject {
         player?.stop()
         player = nil
         playing = nil
+        restoreSessionAfterAudiblePlayback()
+    }
+
+    /// After an audible line ends, put the shared session back to
+    /// the plain category (no .duckOthers). The keep-alive loop is
+    /// still "playing" at that point, and leaving the ducking
+    /// category in place would keep other apps' audio ducked for as
+    /// long as auto-receive stays on. Only needed while the
+    /// keep-alive holds the session; with no keep-alive there is
+    /// nothing playing to sustain a duck.
+    private func restoreSessionAfterAudiblePlayback() {
+        #if os(iOS)
+        guard audibleDuckApplied else { return }
+        audibleDuckApplied = false
+        guard keepAlivePlayer != nil else { return }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .spokenAudio)
+            try session.setActive(true)
+        } catch {
+            // Best effort: the next keep-alive restart reapplies the
+            // plain category anyway.
+        }
+        #endif
     }
 
     func clearCandidate() {
@@ -798,6 +833,11 @@ final class TrialViewModel: ObservableObject {
     /// restarts the loop whenever it is no longer playing.
     private func ensureQueueKeepAlive() {
         guard queueEnabled else { return }
+        // If an audible line finished on its own (e.g. a manual
+        // preview), undo its ducking category here at the latest.
+        if audibleDuckApplied, player?.isPlaying != true {
+            restoreSessionAfterAudiblePlayback()
+        }
         if let keepAlivePlayer, keepAlivePlayer.isPlaying { return }
         logQueueEvent("KA", "キープアライブ停止を検出、再開する")
         keepAlivePlayer?.stop()
@@ -1190,6 +1230,7 @@ final class TrialViewModel: ObservableObject {
                 if player?.isPlaying != true { break }
                 try? await Task.sleep(for: .milliseconds(500))
             }
+            restoreSessionAfterAudiblePlayback()
             if !playStarted {
                 logQueueEvent("PLAY", "play_error id=\(item.id) 再生が開始されなかった (alert=\(alert?.text ?? "-"))")
             } else if player?.isPlaying == true {
