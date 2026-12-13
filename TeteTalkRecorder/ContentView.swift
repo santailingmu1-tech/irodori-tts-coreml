@@ -90,6 +90,7 @@ struct ContentView: View {
         case .recording: return "録音中…"
         case .sending: return "送信中…"
         case .done: return "送信しました"
+        case .discarded(let message): return message
         case .error(let message): return message
         }
     }
@@ -112,23 +113,21 @@ struct ContentView: View {
                 }
             }
             Section(header: Text("自動停止")) {
-                Stepper(value: $settings.silenceSeconds, in: 1.0...4.0, step: 0.5) {
-                    Text("無音が \(settings.silenceSeconds, specifier: "%.1f") 秒続いたら停止")
+                Stepper(value: $settings.silenceSeconds, in: 1.0...3.0, step: 0.25) {
+                    Text("無音が \(settings.silenceSeconds, specifier: "%.2f") 秒続いたら停止")
                 }
                 Stepper(value: $settings.maxSeconds, in: 10...60, step: 5) {
                     Text("上限 \(Int(settings.maxSeconds)) 秒で必ず停止")
                 }
-                Stepper(value: $settings.noVoiceTimeoutSeconds, in: 0...20, step: 1) {
-                    Text(settings.noVoiceTimeoutSeconds == 0
-                         ? "声がない場合は上限まで録音"
-                         : "声がなければ \(Int(settings.noVoiceTimeoutSeconds)) 秒で停止")
-                }
+                Text("声が5秒間検出できない場合は、送信せずに破棄します（誤って録音が始まった場合の対策）。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
-            Section(header: Text("無音判定の閾値（上級）")) {
-                Stepper(value: $settings.thresholdDB, in: -55...-25, step: 1) {
-                    Text("\(Int(settings.thresholdDB)) dB")
+            Section(header: Text("声の感度（上級）")) {
+                Stepper(value: $settings.sensitivityDB, in: 7...15, step: 1) {
+                    Text("環境音 +\(Int(settings.sensitivityDB)) dB")
                 }
-                Text("これより大きい音を「声」とみなします。うるさい環境では上げる（-35など）、静かな環境では下げる（-45など）と誤判定が減ります。")
+                Text("無音判定は、録音開始直後に測った環境音の大きさを基準に自動調整されます。この値は「環境音よりどれだけ大きい音を声とみなすか」です。うるさい環境で誤判定が多いときは上げる、静かな環境で小声を拾わないときは下げてください。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

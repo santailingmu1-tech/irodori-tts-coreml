@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// Uploads finished recordings to the MuseKnock Worker, using the exact same
 /// contract as the existing "ててトーク" shortcut:
@@ -45,6 +46,17 @@ final class Uploader: ObservableObject {
         }
         await MainActor.run { self.isUploading = true }
         defer { Task { @MainActor in self.isUploading = false } }
+
+        // Keep the upload alive if the user locks the screen or switches
+        // apps right after speaking (background-task grace, ~30 s).
+        let bgTask = await MainActor.run {
+            UIApplication.shared.beginBackgroundTask(withName: "AudioUpload") {}
+        }
+        defer {
+            if bgTask != .invalid {
+                Task { @MainActor in UIApplication.shared.endBackgroundTask(bgTask) }
+            }
+        }
 
         var request = URLRequest(url: Self.endpoint)
         request.httpMethod = "POST"

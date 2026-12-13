@@ -7,16 +7,28 @@ enum RecorderState: Equatable {
     case recording
     case sending
     case done
+    case discarded(String)
     case error(String)
 }
 
-/// Records with AVAudioRecorder + metering. Auto-stop rules:
-///  - hard cap: maxSeconds after start (always)
-///  - silence: once voice has been detected, if average power stays at or
-///    below thresholdDB for silenceSeconds, stop
-///  - min guard: never auto-stop before minRecordSeconds
-///  - no-voice timeout: if no voice was ever detected and
-///    noVoiceTimeoutSeconds > 0, stop at that point
+/// Records with AVAudioRecorder + metering (50 ms polling).
+///
+/// Silence detection is adaptive with hysteresis (design settled after
+/// consultation with multiple AIs; see recorder_app_20261214.md):
+///  - The noise floor is the median averagePower over 0.2–0.6 s after start
+///    (the first 0.2 s is skipped: route-switch noise), and it slowly tracks
+///    the environment while no voice has been detected yet.
+///  - Voice-on threshold  = clamp(floor + sensitivity,    -42, -18) dBFS
+///    Silence threshold   = clamp(floor + sensitivity - 5.5, -46, -22) dBFS
+///  - Voice counts as detected after the level stays above the on-threshold
+///    for 0.25 s continuously (debounce); the silence timer only resets when
+///    the level stays above the on-threshold for 0.15 s.
+/// Auto-stop rules:
+///  - hard cap at maxSeconds
+///  - silence: after voice detection, level at/below the silence threshold
+///    for silenceSeconds (never before minRecordSeconds)
+///  - no voice at all within noVoiceTimeoutSeconds -> discard, no upload
+///  - auto-stop with total voice < minVoiceSeconds -> discard as misfire
 final class RecorderEngine: NSObject, ObservableObject {
     static let shared = RecorderEngine()
 
@@ -29,9 +41,16 @@ final class RecorderEngine: NSObject, ObservableObject {
     private var timer: Timer?
     private var startedAt: Date?
     private var currentFileURL: URL?
+
+    // Adaptive detection state
+    private var calibrationSamples: [Float] = []
+    private var noiseFloor: Float?
+    private var onStreak: TimeInterval = 0
     private var silenceElapsed: TimeInterval = 0
+    private var voiceTime: TimeInterval = 0
 
     private let settings = AppSettings.shared
+    private let tickInterval: TimeInterval = 0.05
 
     private override init() { super.init() }
 
@@ -65,10 +84,10 @@ final class RecorderEngine: NSObject, ObservableObject {
             let url = Uploader.pendingDirectory.appendingPathComponent(Uploader.fileName(for: now))
             let audioSettings: [String: Any] = [
                 AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-                AVSampleRateKey: 44_100,
+                AVSampleRateKey: 16_000,
                 AVNumberOfChannelsKey: 1,
                 AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue,
-                AVEncoderBitRateKey: 64_000,
+                AVEncoderBitRateKey: 48_000,
             ]
             let rec = try AVAudioRecorder(url: url, settings: audioSettings)
             rec.isMeteringEnabled = true
@@ -83,15 +102,38 @@ final class RecorderEngine: NSObject, ObservableObject {
             elapsed = 0
             levelDB = -80
             voiceDetected = false
+            calibrationSamples = []
+            noiseFloor = nil
+            onStreak = 0
             silenceElapsed = 0
+            voiceTime = 0
             state = .recording
-            UINotificationFeedbackGenerator().prepare()
-            timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(routeChanged),
+                name: AVAudioSession.routeChangeNotification, object: session)
+            timer = Timer.scheduledTimer(withTimeInterval: tickInterval, repeats: true) { [weak self] _ in
                 self?.tick()
             }
         } catch {
             state = .error("録音の準備に失敗しました")
         }
+    }
+
+    @objc private func routeChanged() {
+        // Input route changed mid-recording (e.g. AirPods removed):
+        // stop safely instead of recording garbage.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isRecording else { return }
+            self.stop(reason: .routeChange)
+        }
+    }
+
+    private func onThreshold(floor: Float) -> Float {
+        min(-18, max(-42, floor + Float(settings.sensitivityDB)))
+    }
+
+    private func offThreshold(floor: Float) -> Float {
+        min(-22, max(-46, floor + Float(settings.sensitivityDB) - 5.5))
     }
 
     private func tick() {
@@ -101,28 +143,51 @@ final class RecorderEngine: NSObject, ObservableObject {
         levelDB = power
         elapsed = rec.currentTime
 
-        let threshold = Float(settings.thresholdDB)
-        if power > threshold {
-            voiceDetected = true
-            silenceElapsed = 0
-        } else if voiceDetected {
-            silenceElapsed += 0.1
+        // Calibration window: 0.2–0.6 s.
+        if noiseFloor == nil {
+            if elapsed >= 0.2 && elapsed <= 0.6 {
+                calibrationSamples.append(power)
+            } else if elapsed > 0.6 {
+                let sorted = calibrationSamples.sorted()
+                noiseFloor = sorted.isEmpty ? -50 : sorted[sorted.count / 2]
+            }
+        }
+
+        if let floor = noiseFloor {
+            // Slow floor tracking until the first voice is detected.
+            if !voiceDetected && power < floor + 6 {
+                noiseFloor = floor + 0.05 * (power - floor)
+            }
+            let onT = onThreshold(floor: noiseFloor ?? floor)
+            let offT = offThreshold(floor: noiseFloor ?? floor)
+
+            if power >= onT {
+                onStreak += tickInterval
+                voiceTime += tickInterval
+                if onStreak >= 0.25 { voiceDetected = true }
+                if onStreak >= 0.15 { silenceElapsed = 0 }
+            } else if power <= offT {
+                onStreak = 0
+                if voiceDetected { silenceElapsed += tickInterval }
+            } else {
+                // Between thresholds: hold the silence timer.
+                onStreak = 0
+            }
         }
 
         if elapsed >= settings.maxSeconds {
             stop(reason: .cap)
-        } else if elapsed >= settings.minRecordSeconds,
-                  voiceDetected,
+        } else if voiceDetected,
+                  elapsed >= settings.minRecordSeconds,
                   silenceElapsed >= settings.silenceSeconds {
             stop(reason: .silence)
-        } else if settings.noVoiceTimeoutSeconds > 0,
-                  !voiceDetected,
+        } else if !voiceDetected, noiseFloor != nil,
                   elapsed >= settings.noVoiceTimeoutSeconds {
             stop(reason: .noVoice)
         }
     }
 
-    private enum StopReason { case manual, silence, cap, noVoice }
+    private enum StopReason { case manual, silence, cap, noVoice, routeChange }
 
     private func stop(reason: StopReason) {
         guard isRecording, let rec = recorder, let url = currentFileURL, let start = startedAt else { return }
@@ -130,7 +195,25 @@ final class RecorderEngine: NSObject, ObservableObject {
         timer = nil
         rec.stop()
         recorder = nil
+        NotificationCenter.default.removeObserver(self, name: AVAudioSession.routeChangeNotification, object: nil)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+
+        let discard: String?
+        switch reason {
+        case .noVoice:
+            discard = "声が検出できなかったため、送信せず破棄しました"
+        case .silence, .cap, .routeChange:
+            discard = voiceTime < settings.minVoiceSeconds
+                ? "声が短すぎたため、送信せず破棄しました" : nil
+        case .manual:
+            discard = nil
+        }
+        if let discard {
+            try? FileManager.default.removeItem(at: url)
+            state = .discarded(discard)
+            Uploader.shared.refreshPendingCount()
+            return
+        }
 
         if reason != .manual {
             UINotificationFeedbackGenerator().notificationOccurred(.success)

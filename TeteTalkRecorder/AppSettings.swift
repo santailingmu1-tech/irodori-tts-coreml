@@ -1,7 +1,8 @@
 import Foundation
 
-/// User-tunable parameters. Defaults follow the design baseline agreed for v1;
-/// they live in one place so they can be adjusted without touching the engine.
+/// User-tunable parameters. The silence detection itself is adaptive
+/// (noise floor measured at the start of each recording, plus hysteresis);
+/// these settings only tune its behaviour.
 final class AppSettings: ObservableObject {
     static let shared = AppSettings()
 
@@ -9,9 +10,7 @@ final class AppSettings: ObservableObject {
     private enum Key {
         static let silenceSeconds = "silenceSeconds"
         static let maxSeconds = "maxSeconds"
-        static let thresholdDB = "thresholdDB"
-        static let minRecordSeconds = "minRecordSeconds"
-        static let noVoiceTimeoutSeconds = "noVoiceTimeoutSeconds"
+        static let sensitivityDB = "sensitivityDB"
     }
 
     /// Silence duration (after voice was detected) that triggers auto-stop.
@@ -22,22 +21,23 @@ final class AppSettings: ObservableObject {
     @Published var maxSeconds: Double {
         didSet { defaults.set(maxSeconds, forKey: Key.maxSeconds) }
     }
-    /// Voice/silence threshold in dBFS (average power). Levels above are "voice".
-    @Published var thresholdDB: Double {
-        didSet { defaults.set(thresholdDB, forKey: Key.thresholdDB) }
-    }
-    /// Never auto-stop before this many seconds have elapsed.
-    let minRecordSeconds: Double = 2.0
-    /// If no voice is detected at all, stop after this many seconds
-    /// (0 = keep recording until the hard cap).
-    @Published var noVoiceTimeoutSeconds: Double {
-        didSet { defaults.set(noVoiceTimeoutSeconds, forKey: Key.noVoiceTimeoutSeconds) }
+    /// Voice-onset margin above the measured noise floor, in dB.
+    /// Higher = less sensitive (fewer false triggers in noise).
+    @Published var sensitivityDB: Double {
+        didSet { defaults.set(sensitivityDB, forKey: Key.sensitivityDB) }
     }
 
+    /// Never silence-stop before this many seconds have elapsed.
+    let minRecordSeconds: Double = 2.0
+    /// If no voice is detected within this time, discard without uploading.
+    let noVoiceTimeoutSeconds: Double = 5.0
+    /// Total detected voice shorter than this is treated as a misfire
+    /// (cough, clothing noise, button click) and discarded on auto-stop.
+    let minVoiceSeconds: Double = 0.4
+
     private init() {
-        silenceSeconds = defaults.object(forKey: Key.silenceSeconds) as? Double ?? 2.0
+        silenceSeconds = defaults.object(forKey: Key.silenceSeconds) as? Double ?? 1.5
         maxSeconds = defaults.object(forKey: Key.maxSeconds) as? Double ?? 20.0
-        thresholdDB = defaults.object(forKey: Key.thresholdDB) as? Double ?? -40.0
-        noVoiceTimeoutSeconds = defaults.object(forKey: Key.noVoiceTimeoutSeconds) as? Double ?? 0.0
+        sensitivityDB = defaults.object(forKey: Key.sensitivityDB) as? Double ?? 11.0
     }
 }
