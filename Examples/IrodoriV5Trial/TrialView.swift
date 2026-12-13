@@ -325,42 +325,46 @@ private struct VoiceQueueSettingsView: View {
             } header: {
                 Text("てての返事を自動で読み上げ")
             } footer: {
-                Text("数秒ごとに新着を確認し、選択中の参照音声で自動で読み上げます。自動受信がオンの間は、他のアプリを開いている間も裏で確認と読み上げを続けます（無音再生で動作を維持するため、バッテリー消費は増えます）。トークンはこの端末のキーチェーンにのみ保存されます。")
+                Text("新着はWebSocketで即時に受け取り、選択中の参照音声で自動で読み上げます（接続が切れた場合は数秒ごとの確認に自動で切り替わります）。自動受信がオンの間は、他のアプリを開いている間も裏で受信と読み上げを続けます（無音再生で動作を維持するため、バッテリー消費は増えます）。トークンはこの端末のキーチェーンにのみ保存されます。")
             }
             .disabled(model.busy)
-            if let status = model.queueStatus {
-                Section("状態") {
+            Section("状態") {
+                LabeledContent("接続方式") {
+                    Text(model.queueTransportLabel)
+                }
+                .font(.footnote)
+                if let status = model.queueStatus {
                     Text(status).font(.footnote).foregroundStyle(.secondary)
-                    if let created = model.queueLastItemCreatedAt {
-                        LabeledContent("最終投入") {
-                            Text(created, format: .dateTime.hour().minute().second())
-                        }
-                        .font(.footnote)
+                }
+                if let created = model.queueLastItemCreatedAt {
+                    LabeledContent("最終投入") {
+                        Text(created, format: .dateTime.hour().minute().second())
                     }
-                    if let fetched = model.queueLastFetchAt {
-                        LabeledContent("最終取得") {
-                            Text(fetched, format: .dateTime.hour().minute().second())
-                        }
-                        .font(.footnote)
+                    .font(.footnote)
+                }
+                if let fetched = model.queueLastFetchAt {
+                    LabeledContent("最終取得") {
+                        Text(fetched, format: .dateTime.hour().minute().second())
                     }
-                    if let synthesized = model.queueLastSynthAt {
-                        LabeledContent("最終合成完了") {
-                            Text(synthesized, format: .dateTime.hour().minute().second())
-                        }
-                        .font(.footnote)
+                    .font(.footnote)
+                }
+                if let synthesized = model.queueLastSynthAt {
+                    LabeledContent("最終合成完了") {
+                        Text(synthesized, format: .dateTime.hour().minute().second())
                     }
-                    if let seconds = model.queueLastSynthSeconds {
-                        LabeledContent("最終合成所要") {
-                            Text(String(format: "%.1f秒", seconds))
-                        }
-                        .font(.footnote)
+                    .font(.footnote)
+                }
+                if let seconds = model.queueLastSynthSeconds {
+                    LabeledContent("最終合成所要") {
+                        Text(String(format: "%.1f秒", seconds))
                     }
-                    if let played = model.queueLastPlayAt {
-                        LabeledContent("最終再生開始") {
-                            Text(played, format: .dateTime.hour().minute().second())
-                        }
-                        .font(.footnote)
+                    .font(.footnote)
+                }
+                if let played = model.queueLastPlayAt {
+                    LabeledContent("最終再生開始") {
+                        Text(played, format: .dateTime.hour().minute().second())
                     }
+                    .font(.footnote)
                 }
             }
         }

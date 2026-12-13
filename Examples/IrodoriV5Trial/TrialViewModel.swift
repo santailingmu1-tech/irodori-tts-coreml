@@ -108,6 +108,15 @@ final class TrialViewModel: ObservableObject {
     @Published var queueURLString = ""
     @Published var queueToken = ""
     @Published private(set) var queueStatus: String?
+    @Published private(set) var queueTransportLabel = "ポーリング"
+    private var queueWSLive = false {
+        didSet { queueTransportLabel = queueWSLive ? "WebSocket接続中" : "ポーリング" }
+    }
+    private var wsTask: URLSessionWebSocketTask?
+    private var wsReceiveTask: Task<Void, Never>?
+    private var wsPingTask: Task<Void, Never>?
+    private var wsReconnectTask: Task<Void, Never>?
+    private var wsReconnectDelaySeconds = 1.0
     @Published private(set) var queueLastItemCreatedAt: Date?
     @Published private(set) var queueLastFetchAt: Date?
     @Published private(set) var queueLastSynthAt: Date?
@@ -592,11 +601,110 @@ final class TrialViewModel: ObservableObject {
     }()
     #endif
 
+    // MARK: Voice queue WebSocket (push transport, polling is the fallback)
+
+    private func startQueueWebSocket() {
+        stopQueueWebSocket()
+        guard queueEnabled else { return }
+        connectQueueWebSocket()
+    }
+
+    private func connectQueueWebSocket() {
+        let client = VoiceQueueClient(queueURLString: queueURLString, token: queueToken)
+        guard client.isConfigured, let request = client.makeWebSocketRequest() else { return }
+        let task = URLSession.shared.webSocketTask(with: request)
+        wsTask = task
+        task.resume()
+        // The Worker answers an application-level "ping" with "pong";
+        // the first reply also proves the handshake really completed.
+        task.send(.string("ping")) { _ in }
+        wsReceiveTask = Task { [weak self] in
+            await self?.runQueueWebSocketReceive(task)
+        }
+        wsPingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(25))
+                if Task.isCancelled { break }
+                await self?.pingQueueWebSocket(task)
+            }
+        }
+    }
+
+    private func runQueueWebSocketReceive(_ task: URLSessionWebSocketTask) async {
+        while !Task.isCancelled, wsTask === task {
+            do {
+                _ = try await task.receive()
+                if !queueWSLive {
+                    queueWSLive = true
+                    wsReconnectDelaySeconds = 1
+                }
+                // Any push means new items are waiting. Fetch and process
+                // through the normal path, which also resynchronises the
+                // queue after a reconnect.
+                Task { [weak self] in _ = await self?.pollQueueOnce() }
+            } catch {
+                queueWebSocketDisconnected(task)
+                return
+            }
+        }
+    }
+
+    private func pingQueueWebSocket(_ task: URLSessionWebSocketTask) {
+        guard wsTask === task else { return }
+        task.sendPing { [weak self] error in
+            guard error != nil else { return }
+            Task { @MainActor [weak self] in self?.queueWebSocketDisconnected(task) }
+        }
+    }
+
+    private func queueWebSocketDisconnected(_ task: URLSessionWebSocketTask) {
+        guard wsTask === task else { return }
+        wsTask = nil
+        queueWSLive = false
+        wsReceiveTask?.cancel()
+        wsReceiveTask = nil
+        wsPingTask?.cancel()
+        wsPingTask = nil
+        task.cancel(with: .goingAway, reason: nil)
+        // Reconnect with exponential backoff (1s doubling, capped at
+        // 30s). Until the socket is back, the polling loop below runs
+        // at its normal burst/backoff rate as the fallback transport.
+        guard queueEnabled, wsReconnectTask == nil else { return }
+        let delay = wsReconnectDelaySeconds
+        wsReconnectDelaySeconds = min(wsReconnectDelaySeconds * 2, 30)
+        wsReconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            await self?.finishQueueWebSocketReconnect()
+        }
+    }
+
+    private func finishQueueWebSocketReconnect() async {
+        wsReconnectTask = nil
+        guard queueEnabled else { return }
+        connectQueueWebSocket()
+        _ = await pollQueueOnce()
+    }
+
+    private func stopQueueWebSocket() {
+        wsReconnectTask?.cancel()
+        wsReconnectTask = nil
+        wsReceiveTask?.cancel()
+        wsReceiveTask = nil
+        wsPingTask?.cancel()
+        wsPingTask = nil
+        wsTask?.cancel(with: .normalClosure, reason: nil)
+        wsTask = nil
+        queueWSLive = false
+        wsReconnectDelaySeconds = 1
+    }
+
     private func updateQueuePolling() {
         queueTask?.cancel()
         queueTask = nil
         applyQueueIdleTimer()
         guard queueEnabled else {
+            stopQueueWebSocket()
             #if os(iOS)
             stopQueueKeepAlive()
             #endif
@@ -605,6 +713,7 @@ final class TrialViewModel: ObservableObject {
         #if os(iOS)
         startQueueKeepAlive()
         #endif
+        startQueueWebSocket()
         queueTask = Task { [weak self] in
             var emptyStreak = 0
             var burstUntil = ContinuousClock.now
@@ -620,10 +729,15 @@ final class TrialViewModel: ObservableObject {
                 } else {
                     emptyStreak += 1
                 }
-                // Outside the burst window, back off while the queue
-                // stays empty so an idle app does not poll at full rate.
+                // While the WebSocket is live it is the transport and
+                // this loop is only a slow safety net. Otherwise, back
+                // off while the queue stays empty so an idle app does
+                // not poll at full rate.
+                let wsLive = await self?.queueWSLive ?? false
                 let interval: Duration
-                if ContinuousClock.now < burstUntil {
+                if wsLive {
+                    interval = .seconds(60)
+                } else if ContinuousClock.now < burstUntil {
                     interval = .seconds(1.5)
                 } else {
                     interval = emptyStreak >= 10 ? .seconds(15) : .seconds(3)
@@ -811,6 +925,20 @@ struct VoiceQueueClient {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.timeoutInterval = 15
         return request
+    }
+
+    /// Handshake request for the push channel, derived from the queue
+    /// URL the same way the ack URL is: the sibling path `ws`, with the
+    /// scheme upgraded to wss. The token travels in the Authorization
+    /// header of the handshake, which the Worker verifies before the
+    /// upgrade reaches the Durable Object.
+    func makeWebSocketRequest() -> URLRequest? {
+        guard isConfigured, let queueURL = URL(string: queueURLString) else { return nil }
+        let wsBase = queueURL.deletingLastPathComponent().appendingPathComponent("ws")
+        guard var components = URLComponents(url: wsBase, resolvingAgainstBaseURL: false) else { return nil }
+        components.scheme = components.scheme == "http" ? "ws" : "wss"
+        guard let url = components.url else { return nil }
+        return makeRequest(url: url, method: "GET")
     }
 
     private func check(_ response: URLResponse) throws {
