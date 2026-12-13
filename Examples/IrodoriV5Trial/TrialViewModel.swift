@@ -552,6 +552,22 @@ final class TrialViewModel: ObservableObject {
         keepAlivePlayer = nil
     }
 
+    /// The system can pause the keep-alive player in ways whose
+    /// recovery never reaches a still-running app (a route change, a
+    /// media-services reset, an interruption whose "ended" was
+    /// delivered while the app was momentarily not running). Nothing
+    /// else re-checks the player after start, so a silently stopped
+    /// loop would leave the app to be suspended at the next
+    /// opportunity. The polling loop calls this every cycle and
+    /// restarts the loop whenever it is no longer playing.
+    private func ensureQueueKeepAlive() {
+        guard queueEnabled else { return }
+        if let keepAlivePlayer, keepAlivePlayer.isPlaying { return }
+        keepAlivePlayer?.stop()
+        keepAlivePlayer = nil
+        startQueueKeepAlive()
+    }
+
     /// Another app's audio (a call, navigation, another player) can
     /// interrupt the audio session and silently stop the keep-alive,
     /// which would leave the app to be suspended in the background.
@@ -581,9 +597,16 @@ final class TrialViewModel: ObservableObject {
         }
     }
 
-    /// One second of silence as WAV data, looped by the keep-alive player.
+    /// One second of near-silence as WAV data, looped by the keep-alive
+    /// player. The samples are deliberately NOT digital silence: a
+    /// very low level noise (peaks around -48 dBFS, inaudible in
+    /// practice) keeps the audio output non-zero. With an all-zero
+    /// loop the system can treat the app as producing no audio at
+    /// all, and the app is then suspended a few minutes after the
+    /// last audible line even though the player still reports itself
+    /// as playing — which is exactly the failure seen on device.
     private static let silentWAVData: Data = {
-        let sampleRate: UInt32 = 8000
+        let sampleRate: UInt32 = 44100
         let samples = Int(sampleRate) // 1 second, mono, 16-bit PCM
         var bytes = [UInt8]()
         func text(_ s: String) { bytes.append(contentsOf: s.utf8) }
@@ -596,7 +619,13 @@ final class TrialViewModel: ObservableObject {
         text("fmt "); u32(16); u16(1); u16(1)
         u32(sampleRate); u32(sampleRate * 2); u16(2); u16(16)
         text("data"); u32(UInt32(samples * 2))
-        bytes += [UInt8](repeating: 0, count: samples * 2)
+        // Deterministic low-level noise (LCG), amplitude -128...127.
+        var state: UInt32 = 0x1234_5678
+        for _ in 0..<samples {
+            state = state &* 1_664_525 &+ 1_013_904_223
+            let value = Int16(Int32(state >> 24) - 128)
+            u16(UInt16(bitPattern: value))
+        }
         return Data(bytes)
     }()
     #endif
@@ -719,6 +748,9 @@ final class TrialViewModel: ObservableObject {
             var burstUntil = ContinuousClock.now
             while !Task.isCancelled {
                 let took = await self?.pollQueueOnce() ?? false
+                #if os(iOS)
+                await self?.ensureQueueKeepAlive()
+                #endif
                 if took {
                     emptyStreak = 0
                     // Burst mode: right after a line arrives, the
