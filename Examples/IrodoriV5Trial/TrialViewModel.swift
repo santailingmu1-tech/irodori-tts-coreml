@@ -1,5 +1,6 @@
 import IrodoriTTSV5
 import AVFoundation
+import Security
 import SwiftUI
 
 struct SynthesisHistory {
@@ -103,6 +104,13 @@ final class TrialViewModel: ObservableObject {
     @Published private(set) var storageMessage: String?
     @Published private(set) var playing: URL?
     @Published var alert: AlertMessage?
+    @Published var queueEnabled = false
+    @Published var queueURLString = ""
+    @Published var queueToken = ""
+    @Published private(set) var queueStatus: String?
+    private var queueTask: Task<Void, Never>?
+    private var queueForeground = true
+    private var queueProcessing = false
 
     private let documents: URL
     private let store: IrodoriV5ModelStore
@@ -126,6 +134,10 @@ final class TrialViewModel: ObservableObject {
         reloadReferences()
         let selected = UserDefaults.standard.string(forKey: "trialReferenceID")
         selectedReference = references.first { $0.id.uuidString == selected }
+        queueEnabled = UserDefaults.standard.bool(forKey: "voiceQueueEnabled")
+        queueURLString = UserDefaults.standard.string(forKey: "voiceQueueURL") ?? VoiceQueueClient.defaultURL
+        queueToken = VoiceQueueKeychain.load() ?? ""
+        updateQueuePolling()
     }
 
     var busy: Bool { activity != nil }
@@ -468,5 +480,261 @@ final class TrialViewModel: ObservableObject {
             do { try await action() }
             catch { self.alert = AlertMessage(text: error.localizedDescription) }
         }
+    }
+
+    // MARK: - Voice queue (auto receive)
+
+    func saveQueueSettings() {
+        UserDefaults.standard.set(queueEnabled, forKey: "voiceQueueEnabled")
+        UserDefaults.standard.set(queueURLString, forKey: "voiceQueueURL")
+        VoiceQueueKeychain.save(queueToken)
+        updateQueuePolling()
+    }
+
+    func setQueueForeground(_ active: Bool) {
+        queueForeground = active
+        applyQueueIdleTimer()
+    }
+
+    /// While auto-receive is on and the app is in front, keep the screen
+    /// awake: this app is used as a desk-side speaker, and an auto-locked
+    /// screen would silently stop the polling.
+    private func applyQueueIdleTimer() {
+        #if os(iOS)
+        UIApplication.shared.isIdleTimerDisabled = queueEnabled && queueForeground
+        #endif
+    }
+
+    private func updateQueuePolling() {
+        queueTask?.cancel()
+        queueTask = nil
+        applyQueueIdleTimer()
+        guard queueEnabled else { return }
+        queueTask = Task { [weak self] in
+            var emptyStreak = 0
+            while !Task.isCancelled {
+                let took = await self?.pollQueueOnce() ?? false
+                emptyStreak = took ? 0 : emptyStreak + 1
+                // Chat lines arrive in bursts; back off while the queue stays
+                // empty so an idle foreground app does not poll at full rate.
+                let interval: Duration = emptyStreak >= 10 ? .seconds(15) : .seconds(3)
+                try? await Task.sleep(for: interval)
+            }
+        }
+    }
+
+    func testQueueConnection() {
+        let client = VoiceQueueClient(queueURLString: queueURLString, token: queueToken)
+        guard client.isConfigured else {
+            queueStatus = "接続テスト：キューURLとトークンを設定してください。"
+            return
+        }
+        Task {
+            do {
+                let items = try await client.fetchPending()
+                queueStatus = "接続テスト：成功（未処理 \(items.count) 件）"
+            } catch {
+                queueStatus = "接続テスト：失敗（\(error.localizedDescription)）"
+            }
+        }
+    }
+
+    // Processed IDs and per-item attempt counts survive restarts, so a line
+    // that was already played is never read twice, and a line that keeps
+    // crashing synthesis cannot loop forever.
+    private var processedQueueIDs: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "voiceQueueProcessedIDs") ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: "voiceQueueProcessedIDs") }
+    }
+
+    private func queueAttempts(for id: String) -> Int {
+        (UserDefaults.standard.dictionary(forKey: "voiceQueueAttempts") as? [String: Int])?[id] ?? 0
+    }
+
+    private func setQueueAttempts(_ value: Int, for id: String) {
+        var attempts = (UserDefaults.standard.dictionary(forKey: "voiceQueueAttempts") as? [String: Int]) ?? [:]
+        if value <= 0 { attempts.removeValue(forKey: id) } else { attempts[id] = value }
+        UserDefaults.standard.set(attempts, forKey: "voiceQueueAttempts")
+    }
+
+    private func markQueueProcessed(_ id: String) {
+        var ids = processedQueueIDs
+        if !ids.contains(id) { ids.append(id) }
+        processedQueueIDs = Array(ids.suffix(50))
+        setQueueAttempts(0, for: id)
+    }
+
+    @discardableResult
+    private func pollQueueOnce() async -> Bool {
+        guard queueForeground, !queueProcessing, ready, activity == nil,
+              player?.isPlaying != true, selectedReference != nil else { return false }
+        let client = VoiceQueueClient(queueURLString: queueURLString, token: queueToken)
+        guard client.isConfigured else {
+            queueStatus = "自動受信：キューURLとトークンを設定してください。"
+            return false
+        }
+        do {
+            let items = try await client.fetchPending()
+            // Items this device already consumed can still be listed when an
+            // earlier ack did not reach the server; ack them again (the ack
+            // is idempotent) and never play them twice.
+            var next: VoiceQueueClient.Item?
+            for item in items {
+                if processedQueueIDs.contains(item.id) {
+                    try? await client.ack(id: item.id)
+                } else if next == nil {
+                    next = item
+                }
+            }
+            guard let item = next else { return false }
+            queueProcessing = true
+            defer { queueProcessing = false }
+            await processQueueItem(item, client: client)
+            return true
+        } catch {
+            queueStatus = "自動受信：取得に失敗しました（\(error.localizedDescription)）"
+            return false
+        }
+    }
+
+    private func processQueueItem(_ item: VoiceQueueClient.Item, client: VoiceQueueClient) async {
+        let attempts = queueAttempts(for: item.id) + 1
+        setQueueAttempts(attempts, for: item.id)
+        if attempts > 3 {
+            // The same line failed repeatedly (or crashed the app mid-way);
+            // consume it without synthesizing so the queue can move on.
+            markQueueProcessed(item.id)
+            try? await client.ack(id: item.id)
+            queueStatus = "自動受信：繰り返し失敗した文を破棄しました。"
+            return
+        }
+        activity = "自動受信を合成中…"
+        status = nil
+        do {
+            let request = try makeRequest(text: item.text, style: item.style ?? style,
+                                          seed: seed, reference: selectedReference)
+            let result = try await engine.synthesize(request)
+            let clip = try await saveClip(result, style: request.style, previous: currentClip?.url)
+            currentClip = clip
+            metrics = result.metrics
+            history.record(rtf: result.metrics.rtf, total: result.metrics.totalRTF)
+            activity = nil
+            // Consume the line as playback starts (at-most-once): for spoken
+            // chat replies, re-reading a stale line from the top after an
+            // interruption is worse than skipping it — the text stays in the
+            // chat. The processed-ID record above also blocks a re-read if
+            // this ack does not reach the server.
+            markQueueProcessed(item.id)
+            try? await client.ack(id: item.id)
+            play(clip.url)
+            queueStatus = "自動受信：読み上げ中…"
+            for _ in 0..<1200 {
+                if player?.isPlaying != true { break }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            if queueStatus == "自動受信：読み上げ中…" { queueStatus = "自動受信：待機中" }
+        } catch {
+            activity = nil
+            if attempts >= 3 {
+                markQueueProcessed(item.id)
+                try? await client.ack(id: item.id)
+                queueStatus = "自動受信：合成できない文を破棄しました（\(error.localizedDescription)）"
+            } else {
+                // Leave the item queued; the next poll cycles retry it.
+                queueStatus = "自動受信：合成に失敗、再試行します（\(attempts)/3）"
+            }
+        }
+        refreshModels()
+    }
+}
+
+/// Minimal client for the MuseKnock voice queue. The token is the Worker's
+/// HOOK_TOKEN, entered once by the owner in the app's settings and kept in
+/// the Keychain; it never appears in source.
+struct VoiceQueueClient {
+    struct Item: Decodable {
+        let id: String
+        let text: String
+        let style: String?
+        let created_at: String?
+    }
+
+    private struct ListResponse: Decodable { let items: [Item] }
+
+    static let defaultURL = "https://museknock.santailingmu1.workers.dev/v1/voice/queue"
+
+    let queueURLString: String
+    let token: String
+
+    var isConfigured: Bool {
+        !token.isEmpty && URL(string: queueURLString) != nil
+    }
+
+    private func makeRequest(url: URL, method: String) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 15
+        return request
+    }
+
+    private func check(_ response: URLResponse) throws {
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw IrodoriV5Error.input("キューが HTTP \(code) を返しました。")
+        }
+    }
+
+    func fetchPending() async throws -> [Item] {
+        guard let url = URL(string: queueURLString) else {
+            throw IrodoriV5Error.input("キューURLが不正です。")
+        }
+        let (data, response) = try await URLSession.shared.data(for: makeRequest(url: url, method: "GET"))
+        try check(response)
+        return try JSONDecoder().decode(ListResponse.self, from: data).items
+    }
+
+    func ack(id: String) async throws {
+        guard let queueURL = URL(string: queueURLString) else {
+            throw IrodoriV5Error.input("キューURLが不正です。")
+        }
+        let ackURL = queueURL.deletingLastPathComponent().appendingPathComponent("ack")
+        var request = makeRequest(url: ackURL, method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(["id": id])
+        let (_, response) = try await URLSession.shared.data(for: request)
+        try check(response)
+    }
+}
+
+enum VoiceQueueKeychain {
+    private static let service = "app.stackchan.pet.irodoriv5trial.voicequeue"
+    private static let account = "hook-token"
+
+    private static var baseQuery: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+
+    static func load() -> String? {
+        var query = baseQuery
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func save(_ value: String) {
+        SecItemDelete(baseQuery as CFDictionary)
+        guard !value.isEmpty, let data = value.data(using: .utf8) else { return }
+        var query = baseQuery
+        query[kSecValueData as String] = data
+        query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        SecItemAdd(query as CFDictionary, nil)
     }
 }

@@ -16,7 +16,7 @@ private let editor = Color(uiColor: .tertiarySystemFill)
 #endif
 
 struct TrialView: View {
-    private enum Page { case synthesis, models, references }
+    private enum Page { case synthesis, models, references, queue }
 
     @StateObject var model: TrialViewModel
     @State private var page = Page.synthesis
@@ -43,6 +43,9 @@ struct TrialView: View {
             NavigationStack { references }
                 .tabItem { Label("参照音声", systemImage: "person.crop.circle") }
                 .tag(Page.references)
+            NavigationStack { VoiceQueueSettingsView(model: model) }
+                .tabItem { Label("自動受信", systemImage: "tray.and.arrow.down") }
+                .tag(Page.queue)
         }
         .tint(colorScheme == .dark ? lightIndigo : indigo)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: false) { result in
@@ -71,6 +74,7 @@ struct TrialView: View {
             if model.ready { model.refreshDisplay() } else { model.refreshModels() }
         }
         .onChange(of: scenePhase) { _, phase in
+            model.setQueueForeground(phase == .active)
             if phase == .active { model.refreshModels() }
         }
     }
@@ -300,6 +304,41 @@ struct TrialView: View {
     private func referenceDetails(_ item: IrodoriV5Reference) -> String {
         let seconds = String(format: "%.1f秒", item.seconds)
         return item.seed.map { "\(seconds) · seed \($0)" } ?? seconds
+    }
+}
+
+private struct VoiceQueueSettingsView: View {
+    @ObservedObject var model: TrialViewModel
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("自動受信", isOn: $model.queueEnabled)
+                TextField("キューURL", text: $model.queueURLString)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .autocorrectionDisabled()
+                SecureField("トークン", text: $model.queueToken)
+                Button("設定を保存") { model.saveQueueSettings() }
+                Button("接続テスト") { model.testQueueConnection() }
+            } header: {
+                Text("てての返事を自動で読み上げ")
+            } footer: {
+                Text("アプリが前面にある間、数秒ごとに新着を確認し、選択中の参照音声で自動で読み上げます。トークンはこの端末のキーチェーンにのみ保存されます。")
+            }
+            .disabled(model.busy)
+            if let status = model.queueStatus {
+                Section("状態") {
+                    Text(status).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        }
+        #if os(macOS)
+        .formStyle(.grouped)
+        #endif
+        .navigationTitle("自動受信")
+        .onChange(of: model.queueEnabled) { _, _ in model.saveQueueSettings() }
     }
 }
 
