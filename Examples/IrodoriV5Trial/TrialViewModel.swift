@@ -126,6 +126,12 @@ final class TrialViewModel: ObservableObject {
     private var queueForeground = true
     private var queueProcessing = false
     @Published private(set) var queueEventLogText = ""
+    /// One ID per app launch. Every log line (text and JSONL) carries
+    /// it, so a reader can tell from the log alone whether the app was
+    /// restarted (new boot_id) or merely resumed (same boot_id).
+    let bootID = UUID()
+    private let bootPID = ProcessInfo.processInfo.processIdentifier
+    private var heartbeatTask: Task<Void, Never>?
     #if os(iOS)
     private var keepAlivePlayer: AVAudioPlayer?
     private var interruptionObserver: NSObjectProtocol?
@@ -159,12 +165,19 @@ final class TrialViewModel: ObservableObject {
         queueURLString = UserDefaults.standard.string(forKey: "voiceQueueURL") ?? VoiceQueueClient.defaultURL
         queueToken = VoiceQueueKeychain.load() ?? ""
         restoreQueueEventLog()
-        logQueueEvent("LIFE", "アプリ起動")
+        logQueueEvent("LIFE", "アプリ起動 boot_id=\(bootID.uuidString) pid=\(bootPID)")
         #if os(iOS)
         NotificationCenter.default.addObserver(
             forName: UIApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in self?.logQueueEvent("LIFE", "willTerminate通知") }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.logQueueEvent("LIFE", "メモリ警告 (footprint=\(Self.formatMB(IrodoriV5Memory.current())))")
+            }
         }
         #endif
         updateQueuePolling()
@@ -532,7 +545,9 @@ final class TrialViewModel: ObservableObject {
     }()
 
     func logQueueEvent(_ category: String, _ message: String) {
-        let line = "\(Self.queueEventTimestamp.string(from: Date())) [\(category)] \(message)"
+        let now = Date()
+        let bootShort = String(bootID.uuidString.prefix(8))
+        let line = "\(Self.queueEventTimestamp.string(from: now)) [\(category)] [boot=\(bootShort)] \(message)"
         var lines = UserDefaults.standard.stringArray(forKey: Self.queueEventLogKey) ?? []
         lines.append(line)
         if lines.count > Self.queueEventLogLimit {
@@ -540,11 +555,126 @@ final class TrialViewModel: ObservableObject {
         }
         UserDefaults.standard.set(lines, forKey: Self.queueEventLogKey)
         queueEventLogText = lines.joined(separator: "\n")
+        appendDiagJSONL(category: category, message: message, at: now)
+    }
+
+    // MARK: JSONL diagnostic log (Documents, file-sharing enabled)
+    //
+    // The same events as the on-screen log, one JSON object per line,
+    // appended and flushed line by line so the record survives right
+    // up to a Jetsam kill. The file lives in Documents and the app has
+    // UIFileSharingEnabled, so it can be pulled over USB after a
+    // measurement run without opening the app first.
+    private var diagLogURL: URL { documents.appendingPathComponent("irodori-diag-log.jsonl") }
+    private static let diagLogLimitBytes: UInt64 = 5 * 1024 * 1024
+
+    private func appendDiagJSONL(category: String, message: String, at date: Date) {
+        let record: [String: Any] = [
+            "ts": Self.diagLogTimestamp.string(from: date),
+            "utc_ms": Int(date.timeIntervalSince1970 * 1000),
+            "uptime_s": ProcessInfo.processInfo.systemUptime,
+            "boot_id": bootID.uuidString,
+            "pid": Int(bootPID),
+            "cat": category,
+            "msg": message,
+        ]
+        guard var lineData = try? JSONSerialization.data(withJSONObject: record, options: [.sortedKeys]) else { return }
+        lineData.append(0x0A)
+        let manager = FileManager.default
+        // Rotate at 5 MB: keep one previous generation.
+        if let size = (try? manager.attributesOfItem(atPath: diagLogURL.path))?[.size] as? UInt64,
+           size > Self.diagLogLimitBytes {
+            let rotated = documents.appendingPathComponent("irodori-diag-log.1.jsonl")
+            try? manager.removeItem(at: rotated)
+            try? manager.moveItem(at: diagLogURL, to: rotated)
+        }
+        if let handle = try? FileHandle(forWritingTo: diagLogURL) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: lineData)
+            try? handle.synchronize()
+        } else {
+            try? lineData.write(to: diagLogURL, options: .atomic)
+        }
+    }
+
+    private static let diagLogTimestamp: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    static func formatMB(_ bytes: UInt64?) -> String {
+        guard let bytes else { return "?" }
+        return String(format: "%.0fMB", Double(bytes) / 1_048_576)
+    }
+
+    /// Full NSError chain for a synthesis/playback failure: domain,
+    /// code and description, plus underlying errors. In the
+    /// background, CoreML/Metal failures surface as errors (e.g.
+    /// MTLCommandBufferErrorNotPermitted), not as slow synthesis, so
+    /// the localized description alone is not enough to identify them.
+    static func describeError(_ error: Error) -> String {
+        var parts: [String] = []
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let ns = current, depth < 4 {
+            parts.append("[\(ns.domain) code=\(ns.code)] \(ns.localizedDescription)")
+            current = ns.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return parts.joined(separator: " <- ")
+    }
+
+    // MARK: Heartbeat (liveness proof while in the background)
+    //
+    // Every 20 seconds while auto-receive is on. A suspended app
+    // cannot log its own suspension and a killed app cannot log its
+    // death, so the heartbeat's last timestamp is how the moment the
+    // app stopped gets bracketed after the fact.
+    private func startHeartbeat() {
+        heartbeatTask?.cancel()
+        heartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.logHeartbeat()
+                try? await Task.sleep(for: .seconds(20))
+            }
+        }
+    }
+
+    private func stopHeartbeat() {
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+    }
+
+    private func logHeartbeat() {
+        #if os(iOS)
+        let remaining = UIApplication.shared.backgroundTimeRemaining
+        let remainingText = remaining > 1e8 ? "inf" : String(format: "%.0fs", remaining)
+        let available = os_proc_available_memory()
+        #else
+        let remainingText = "n/a"
+        let available = 0
+        #endif
+        let kaPlaying: Bool = {
+            #if os(iOS)
+            return keepAlivePlayer?.isPlaying ?? false
+            #else
+            return false
+            #endif
+        }()
+        let wsState = queueWSLive ? "live" : (wsTask != nil ? "connecting" : "down")
+        logQueueEvent("HB", "state=\(queueForeground ? "fg" : "bg") bgRemaining=\(remainingText) "
+            + "footprint=\(Self.formatMB(IrodoriV5Memory.current())) avail=\(available > 0 ? Self.formatMB(UInt64(available)) : "?") "
+            + "ka=\(kaPlaying) ws=\(wsState)")
     }
 
     func clearQueueEventLog() {
         UserDefaults.standard.removeObject(forKey: Self.queueEventLogKey)
         queueEventLogText = ""
+        // Also restart the JSONL file so a measurement run starts clean.
+        try? FileManager.default.removeItem(at: diagLogURL)
+        try? FileManager.default.removeItem(at: documents.appendingPathComponent("irodori-diag-log.1.jsonl"))
         logQueueEvent("LOG", "ログをクリア")
     }
 
@@ -791,7 +921,7 @@ final class TrialViewModel: ObservableObject {
                 // Any push means new items are waiting. Fetch and process
                 // through the normal path, which also resynchronises the
                 // queue after a reconnect.
-                Task { [weak self] in _ = await self?.pollQueueOnce() }
+                Task { [weak self] in _ = await self?.pollQueueOnce(route: "ws") }
             } catch {
                 queueWebSocketDisconnected(task, reason: "受信エラー: \(error.localizedDescription)")
                 return
@@ -858,6 +988,7 @@ final class TrialViewModel: ObservableObject {
         queueTask = nil
         applyQueueIdleTimer()
         guard queueEnabled else {
+            stopHeartbeat()
             stopQueueWebSocket()
             #if os(iOS)
             stopQueueKeepAlive()
@@ -867,6 +998,7 @@ final class TrialViewModel: ObservableObject {
         #if os(iOS)
         startQueueKeepAlive()
         #endif
+        startHeartbeat()
         logQueueEvent("QUEUE", "自動受信ON（ポーリング開始）")
         startQueueWebSocket()
         queueTask = Task { [weak self] in
@@ -947,7 +1079,7 @@ final class TrialViewModel: ObservableObject {
     }
 
     @discardableResult
-    private func pollQueueOnce() async -> Bool {
+    private func pollQueueOnce(route: String = "poll") async -> Bool {
         // No foreground requirement: while auto-receive is on, the silent
         // keep-alive player holds the audio background mode, so polling
         // and playback also continue behind other apps.
@@ -976,7 +1108,7 @@ final class TrialViewModel: ObservableObject {
             guard let item = next else { return false }
             queueProcessing = true
             defer { queueProcessing = false }
-            await processQueueItem(item, client: client)
+            await processQueueItem(item, client: client, route: route)
             return true
         } catch {
             queueStatus = "自動受信：取得に失敗しました（\(error.localizedDescription)）"
@@ -998,7 +1130,8 @@ final class TrialViewModel: ObservableObject {
         return plain.date(from: string)
     }
 
-    private func processQueueItem(_ item: VoiceQueueClient.Item, client: VoiceQueueClient) async {
+    private func processQueueItem(_ item: VoiceQueueClient.Item, client: VoiceQueueClient, route: String = "poll") async {
+        logQueueEvent("QUEUE", "msg_received id=\(item.id) route=\(route) chars=\(item.text.count) state=\(queueForeground ? "fg" : "bg")")
         queueLastItemCreatedAt = Self.parseQueueTimestamp(item.created_at)
         let attempts = queueAttempts(for: item.id) + 1
         setQueueAttempts(attempts, for: item.id)
@@ -1012,19 +1145,21 @@ final class TrialViewModel: ObservableObject {
         }
         activity = "自動受信を合成中…"
         status = nil
-        logQueueEvent("SYNTH", "合成開始 (id=\(item.id.prefix(8)) \(item.text.count)文字)")
+        logQueueEvent("SYNTH", "synth_start id=\(item.id) chars=\(item.text.count) state=\(queueForeground ? "fg" : "bg")")
         do {
             let request = try makeRequest(text: item.text, style: item.style ?? style,
                                           seed: seed, reference: selectedReference)
             // Synthesis time is recorded on its own: in the background
             // iOS may deny GPU work to CoreML, which shows up here as a
-            // synthesis that takes far longer than in the foreground.
+            // synthesis that takes far longer than in the foreground —
+            // or, more often, as an outright error (see synth_error).
             let synthStartedAt = Date()
             let result = try await engine.synthesize(request)
             let synthFinishedAt = Date()
             queueLastSynthAt = synthFinishedAt
             queueLastSynthSeconds = synthFinishedAt.timeIntervalSince(synthStartedAt)
-            logQueueEvent("SYNTH", "合成完了 (\(String(format: "%.1f", synthFinishedAt.timeIntervalSince(synthStartedAt)))秒)")
+            logQueueEvent("SYNTH", "synth_end id=\(item.id) \(String(format: "%.1f", synthFinishedAt.timeIntervalSince(synthStartedAt)))秒 "
+                + "units=\(result.metrics.ditComputeUnits ?? "unknown") peak=\(Self.formatMB(result.metrics.memory.peakBytes))")
             let clip = try await saveClip(result, style: request.style, previous: currentClip?.url)
             currentClip = clip
             metrics = result.metrics
@@ -1037,19 +1172,26 @@ final class TrialViewModel: ObservableObject {
             // this ack does not reach the server.
             markQueueProcessed(item.id)
             try? await client.ack(id: item.id)
-            logQueueEvent("PLAY", "再生開始")
+            logQueueEvent("PLAY", "play_start id=\(item.id)")
             play(clip.url)
+            let playStarted = player?.isPlaying == true
             queueLastPlayAt = Date()
             queueStatus = "自動受信：読み上げ中…"
             for _ in 0..<1200 {
                 if player?.isPlaying != true { break }
                 try? await Task.sleep(for: .milliseconds(500))
             }
-            logQueueEvent("PLAY", player?.isPlaying == true ? "再生が10分を超えて継続中" : "再生終了")
+            if !playStarted {
+                logQueueEvent("PLAY", "play_error id=\(item.id) 再生が開始されなかった (alert=\(alert?.text ?? "-"))")
+            } else if player?.isPlaying == true {
+                logQueueEvent("PLAY", "play_long id=\(item.id) 再生が10分を超えて継続中")
+            } else {
+                logQueueEvent("PLAY", "play_end id=\(item.id)")
+            }
             if queueStatus == "自動受信：読み上げ中…" { queueStatus = "自動受信：待機中" }
         } catch {
             activity = nil
-            logQueueEvent("SYNTH", "合成失敗 (\(attempts)回目: \(error.localizedDescription))")
+            logQueueEvent("SYNTH", "synth_error id=\(item.id) (\(attempts)回目) \(Self.describeError(error))")
             if attempts >= 3 {
                 markQueueProcessed(item.id)
                 try? await client.ack(id: item.id)
