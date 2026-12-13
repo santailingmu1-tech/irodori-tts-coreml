@@ -325,12 +325,24 @@ private struct VoiceQueueSettingsView: View {
             } header: {
                 Text("てての返事を自動で読み上げ")
             } footer: {
-                Text("アプリが前面にある間、数秒ごとに新着を確認し、選択中の参照音声で自動で読み上げます。トークンはこの端末のキーチェーンにのみ保存されます。")
+                Text("数秒ごとに新着を確認し、選択中の参照音声で自動で読み上げます。自動受信がオンの間は、他のアプリを開いている間も裏で確認と読み上げを続けます（無音再生で動作を維持するため、バッテリー消費は増えます）。トークンはこの端末のキーチェーンにのみ保存されます。")
             }
             .disabled(model.busy)
             if let status = model.queueStatus {
                 Section("状態") {
                     Text(status).font(.footnote).foregroundStyle(.secondary)
+                    if let fetched = model.queueLastFetchAt {
+                        LabeledContent("最終取得") {
+                            Text(fetched, format: .dateTime.hour().minute().second())
+                        }
+                        .font(.footnote)
+                    }
+                    if let played = model.queueLastPlayAt {
+                        LabeledContent("最終再生開始") {
+                            Text(played, format: .dateTime.hour().minute().second())
+                        }
+                        .font(.footnote)
+                    }
                 }
             }
         }

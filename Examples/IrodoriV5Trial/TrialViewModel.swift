@@ -108,9 +108,14 @@ final class TrialViewModel: ObservableObject {
     @Published var queueURLString = ""
     @Published var queueToken = ""
     @Published private(set) var queueStatus: String?
+    @Published private(set) var queueLastFetchAt: Date?
+    @Published private(set) var queueLastPlayAt: Date?
     private var queueTask: Task<Void, Never>?
     private var queueForeground = true
     private var queueProcessing = false
+    #if os(iOS)
+    private var keepAlivePlayer: AVAudioPlayer?
+    #endif
 
     private let documents: URL
     private let store: IrodoriV5ModelStore
@@ -505,11 +510,67 @@ final class TrialViewModel: ObservableObject {
         #endif
     }
 
+    #if os(iOS)
+    /// While auto-receive is on, a looping silent player keeps the audio
+    /// session active (the app declares the `audio` background mode), so
+    /// iOS does not suspend the app when the owner switches to another
+    /// app and the queue polling below can keep running in the
+    /// background. The keep-alive runs only while auto-receive is on and
+    /// stops the moment it is turned off.
+    private func startQueueKeepAlive() {
+        guard keepAlivePlayer == nil else { return }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .spokenAudio)
+            try session.setActive(true)
+            let silent = try AVAudioPlayer(data: Self.silentWAVData)
+            silent.numberOfLoops = -1
+            guard silent.play() else { return }
+            keepAlivePlayer = silent
+        } catch {
+            // Best effort: without the keep-alive the app still polls
+            // whenever it is in the foreground.
+        }
+    }
+
+    private func stopQueueKeepAlive() {
+        keepAlivePlayer?.stop()
+        keepAlivePlayer = nil
+    }
+
+    /// One second of silence as WAV data, looped by the keep-alive player.
+    private static let silentWAVData: Data = {
+        let sampleRate: UInt32 = 8000
+        let samples = Int(sampleRate) // 1 second, mono, 16-bit PCM
+        var bytes = [UInt8]()
+        func text(_ s: String) { bytes.append(contentsOf: s.utf8) }
+        func u32(_ v: UInt32) {
+            bytes += [UInt8(v & 0xff), UInt8((v >> 8) & 0xff),
+                      UInt8((v >> 16) & 0xff), UInt8((v >> 24) & 0xff)]
+        }
+        func u16(_ v: UInt16) { bytes += [UInt8(v & 0xff), UInt8((v >> 8) & 0xff)] }
+        text("RIFF"); u32(UInt32(36 + samples * 2)); text("WAVE")
+        text("fmt "); u32(16); u16(1); u16(1)
+        u32(sampleRate); u32(sampleRate * 2); u16(2); u16(16)
+        text("data"); u32(UInt32(samples * 2))
+        bytes += [UInt8](repeating: 0, count: samples * 2)
+        return Data(bytes)
+    }()
+    #endif
+
     private func updateQueuePolling() {
         queueTask?.cancel()
         queueTask = nil
         applyQueueIdleTimer()
-        guard queueEnabled else { return }
+        guard queueEnabled else {
+            #if os(iOS)
+            stopQueueKeepAlive()
+            #endif
+            return
+        }
+        #if os(iOS)
+        startQueueKeepAlive()
+        #endif
         queueTask = Task { [weak self] in
             var emptyStreak = 0
             while !Task.isCancelled {
@@ -566,7 +627,10 @@ final class TrialViewModel: ObservableObject {
 
     @discardableResult
     private func pollQueueOnce() async -> Bool {
-        guard queueForeground, !queueProcessing, ready, activity == nil,
+        // No foreground requirement: while auto-receive is on, the silent
+        // keep-alive player holds the audio background mode, so polling
+        // and playback also continue behind other apps.
+        guard !queueProcessing, ready, activity == nil,
               player?.isPlaying != true, selectedReference != nil else { return false }
         let client = VoiceQueueClient(queueURLString: queueURLString, token: queueToken)
         guard client.isConfigured else {
@@ -575,6 +639,7 @@ final class TrialViewModel: ObservableObject {
         }
         do {
             let items = try await client.fetchPending()
+            queueLastFetchAt = Date()
             // Items this device already consumed can still be listed when an
             // earlier ack did not reach the server; ack them again (the ack
             // is idempotent) and never play them twice.
@@ -627,6 +692,7 @@ final class TrialViewModel: ObservableObject {
             markQueueProcessed(item.id)
             try? await client.ack(id: item.id)
             play(clip.url)
+            queueLastPlayAt = Date()
             queueStatus = "自動受信：読み上げ中…"
             for _ in 0..<1200 {
                 if player?.isPlaying != true { break }
