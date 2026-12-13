@@ -180,7 +180,7 @@ final class TrialViewModel: ObservableObject {
         queueURLString = UserDefaults.standard.string(forKey: "voiceQueueURL") ?? VoiceQueueClient.defaultURL
         queueToken = VoiceQueueKeychain.load() ?? ""
         restoreQueueEventLog()
-        logQueueEvent("LIFE", "アプリ起動 boot_id=\(bootID.uuidString) pid=\(bootPID) build=measure4b")
+        logQueueEvent("LIFE", "アプリ起動 boot_id=\(bootID.uuidString) pid=\(bootPID) build=measure4c")
         #if os(iOS)
         NotificationCenter.default.addObserver(
             forName: UIApplication.willTerminateNotification, object: nil, queue: .main
@@ -471,31 +471,97 @@ final class TrialViewModel: ObservableObject {
             return
         }
         stopPlayback()
+        if let failure = startPlaybackOnce(url, useAudibleCategory: true, attemptLabel: "(手動再生)") {
+            alert = AlertMessage(text: failure.localizedDescription)
+        }
+    }
+
+    /// One playback-start attempt under an explicit category shape:
+    /// the audible category (.playback / .spokenAudio /
+    /// [.duckOthers], ducking other apps under the line) or the
+    /// waiting category (.playback / .default / [.mixWithOthers],
+    /// no ducking). Returns nil when a player is playing
+    /// afterwards, or the error that stopped the start.
+    ///
+    /// Every attempt is logged to [PLAY] with the session summary
+    /// (measure4c): measure4b's background playback failure — the
+    /// audible setActive returning 560557684 (!int) at play_start —
+    /// could not be read after the fact because the play lines
+    /// carried no session state at all, above all whether other
+    /// audio was playing at that moment. The probe now records the
+    /// category / mode / options actually in force, otherAudio and
+    /// secondaryAudioShouldBeSilenced on both success and failure.
+    @discardableResult
+    private func startPlaybackOnce(_ url: URL, useAudibleCategory: Bool, attemptLabel: String) -> Error? {
+        player?.stop()
+        player = nil
+        playing = nil
         do {
             #if os(iOS)
             // Audible lines duck other apps' audio instead of
             // interrupting it: the other app (e.g. YouTube) keeps
             // playing at reduced volume under the spoken line and
             // comes back up when the line ends. Ducking applies to
-            // audible playback only (measure4b category split): the
-            // waiting category used by the keep-alive carries
-            // .mixWithOthers and no ducking instead.
+            // the audible category only (measure4b category split):
+            // the waiting category carries .mixWithOthers and no
+            // ducking instead.
             let session = AVAudioSession.sharedInstance()
-            try applyAudibleCategory(to: session)
+            if useAudibleCategory {
+                try applyAudibleCategory(to: session)
+            } else {
+                try applyWaitingCategory(to: session)
+            }
             try session.setActive(true)
-            audibleDuckApplied = true
+            audibleDuckApplied = useAudibleCategory
             #endif
             let audio = try AVAudioPlayer(contentsOf: url)
             guard audio.play() else { throw IrodoriV5Error.input("音声を再生できませんでした。") }
             player = audio
             playing = url
+            #if os(iOS)
+            logQueueEvent("PLAY", "再生開始 \(attemptLabel) 成功 (\(Self.playbackProbe()))")
+            #else
+            logQueueEvent("PLAY", "再生開始 \(attemptLabel) 成功")
+            #endif
+            return nil
         } catch {
-            // measure4a: the audible path's setCategory / setActive
-            // failures land here; keep the full NSError in the event
-            // log, not only the alert's localized text.
-            logQueueEvent("PLAY", "再生開始失敗 (\(Self.describeError(error)))")
-            alert = AlertMessage(text: error.localizedDescription)
+            // measure4a: keep the full NSError in the event log, not
+            // only the alert's localized text — the code of a failed
+            // setActive decides which recovery can work at all.
+            #if os(iOS)
+            logQueueEvent("PLAY", "再生開始 \(attemptLabel) 失敗 (\(Self.describeError(error))) (\(Self.playbackProbe()))")
+            #else
+            logQueueEvent("PLAY", "再生開始 \(attemptLabel) 失敗 (\(Self.describeError(error)))")
+            #endif
+            return error
         }
+    }
+
+    /// Start a queued line's playback (measure4c). The first
+    /// attempt uses the audible (ducking) category, exactly as
+    /// before. What measure4b showed: in the background that
+    /// start can fail with 560557684 (cannotInterruptOthers) —
+    /// ducking asks to lower another app's audio, which the
+    /// system can refuse from the background — and the line was
+    /// then dropped unheard. So on failure this retries under the
+    /// waiting category (.playback / .default / [.mixWithOthers]):
+    /// ducking is lost, but the line mixes over whatever is
+    /// playing instead of not sounding at all. Up to 3 retries,
+    /// 0.4 s apart; every attempt logs its category and the
+    /// session probe via startPlaybackOnce, so the log shows
+    /// which shape finally got through. Returns true only when a
+    /// player is actually playing.
+    private func playQueueClip(_ url: URL) async -> Bool {
+        if startPlaybackOnce(url, useAudibleCategory: true, attemptLabel: "試行1 (可聴カテゴリ)") == nil {
+            return true
+        }
+        for retry in 1...3 {
+            try? await Task.sleep(for: .milliseconds(400))
+            if startPlaybackOnce(url, useAudibleCategory: false, attemptLabel: "フォールバック試行\(retry) (待機カテゴリ)") == nil {
+                return true
+            }
+        }
+        return false
     }
 
     func stopPlayback() {
@@ -1103,6 +1169,19 @@ final class TrialViewModel: ObservableObject {
         return "cat=\(session.category.rawValue) mode=\(session.mode.rawValue) \(Self.categoryOptionsText(session.categoryOptions)) out=\(outputs) other=\(session.isOtherAudioPlaying)"
     }
 
+    /// The session snapshot recorded on every [PLAY] attempt
+    /// (measure4c): the summary above (category / mode / options
+    /// actually in force, route, otherAudio) plus whether the
+    /// system currently wants secondary audio silenced. This is
+    /// the measurement hole measure4b left: its background
+    /// play_start failed with !int and the log held nothing about
+    /// the session at that instant, so whether other audio was
+    /// playing — the fact the !int reading turns on — was unknown.
+    private static func playbackProbe() -> String {
+        let session = AVAudioSession.sharedInstance()
+        return "\(audioSessionSummary()) silenced=\(session.secondaryAudioShouldBeSilenced)"
+    }
+
     /// The waiting category (measure4b category split): .playback /
     /// .default / [.mixWithOthers]. This is the category in force
     /// whenever no audible line is playing — above all while the
@@ -1554,6 +1633,48 @@ final class TrialViewModel: ObservableObject {
         return plain.date(from: string)
     }
 
+    /// Fallback when a queued line could not be played at all
+    /// (measure4c): every start attempt failed, so the line stays
+    /// un-acked on the server and the owner is told with a local
+    /// notification instead of the failure staying silent until
+    /// the app is next opened — the same fallback shape as the
+    /// keep-alive recovery failure (notifyKeepAliveRecoveryFailed),
+    /// extended to playback failures, which measure4b left with no
+    /// retry and no notification. Permission is requested from the
+    /// auto-receive tab (requestQueueNotificationPermission);
+    /// without it this only logs.
+    private func notifyQueuePlaybackFailed(id: String) {
+        #if os(iOS)
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { [weak self] settings in
+            guard settings.authorizationStatus == .authorized
+                    || settings.authorizationStatus == .provisional else {
+                Task { @MainActor [weak self] in
+                    self?.logQueueEvent("PLAY", "再生失敗の通知を出せなかった id=\(id) (許可状態=\(settings.authorizationStatus.rawValue))")
+                }
+                return
+            }
+            let content = UNMutableNotificationContent()
+            content.title = "裏受信が停止しました"
+            content.body = "タップで再開してください。届いた音声を再生できませんでした。"
+            content.sound = .default
+            let request = UNNotificationRequest(
+                identifier: "queuePlaybackFailed-\(UUID().uuidString)",
+                content: content, trigger: nil)
+            center.add(request) { error in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let error {
+                        self.logQueueEvent("PLAY", "再生失敗の通知に失敗 id=\(id) (\(Self.describeError(error)))")
+                    } else {
+                        self.logQueueEvent("PLAY", "再生失敗をローカル通知で知らせた id=\(id)")
+                    }
+                }
+            }
+        }
+        #endif
+    }
+
     private func processQueueItem(_ item: VoiceQueueClient.Item, client: VoiceQueueClient, route: String = "poll") async {
         logQueueEvent("QUEUE", "msg_received id=\(item.id) route=\(route) chars=\(item.text.count) state=\(queueForeground ? "fg" : "bg")")
         queueLastItemCreatedAt = Self.parseQueueTimestamp(item.created_at)
@@ -1589,31 +1710,44 @@ final class TrialViewModel: ObservableObject {
             metrics = result.metrics
             history.record(rtf: result.metrics.rtf, total: result.metrics.totalRTF)
             activity = nil
-            // Consume the line as playback starts (at-most-once): for spoken
-            // chat replies, re-reading a stale line from the top after an
-            // interruption is worse than skipping it — the text stays in the
-            // chat. The processed-ID record above also blocks a re-read if
-            // this ack does not reach the server.
-            markQueueProcessed(item.id)
-            try? await client.ack(id: item.id)
             logQueueEvent("PLAY", "play_start id=\(item.id)")
-            play(clip.url)
-            let playStarted = player?.isPlaying == true
+            // measure4c: the ack now means "playback actually
+            // started". measure4b acked before play_start, so the
+            // server recorded the line as consumed even when the
+            // audible setActive then failed with !int and nothing
+            // was heard — a delivered-but-silent line was invisible
+            // from the server side. Playback therefore goes first
+            // (with the waiting-category fallback inside
+            // playQueueClip), and only a confirmed start is acked
+            // and marked processed. A line whose playback fails in
+            // every attempt is NOT acked: it stays on the server,
+            // the failure is logged explicitly, the local
+            // notification fallback fires, and the attempt counter
+            // above discards it after repeated failures so it
+            // cannot block the queue forever.
+            let playStarted = await playQueueClip(clip.url)
             queueLastPlayAt = Date()
-            queueStatus = "自動受信：読み上げ中…"
-            for _ in 0..<1200 {
-                if player?.isPlaying != true { break }
-                try? await Task.sleep(for: .milliseconds(500))
-            }
-            restoreSessionAfterAudiblePlayback()
-            if !playStarted {
-                logQueueEvent("PLAY", "play_error id=\(item.id) 再生が開始されなかった (alert=\(alert?.text ?? "-"))")
-            } else if player?.isPlaying == true {
-                logQueueEvent("PLAY", "play_long id=\(item.id) 再生が10分を超えて継続中")
+            if playStarted {
+                markQueueProcessed(item.id)
+                try? await client.ack(id: item.id)
+                logQueueEvent("PLAY", "play_started id=\(item.id) ack送信（再生開始を確認）")
+                queueStatus = "自動受信：読み上げ中…"
+                for _ in 0..<1200 {
+                    if player?.isPlaying != true { break }
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
+                restoreSessionAfterAudiblePlayback()
+                if player?.isPlaying == true {
+                    logQueueEvent("PLAY", "play_long id=\(item.id) 再生が10分を超えて継続中")
+                } else {
+                    logQueueEvent("PLAY", "play_end id=\(item.id)")
+                }
+                if queueStatus == "自動受信：読み上げ中…" { queueStatus = "自動受信：待機中" }
             } else {
-                logQueueEvent("PLAY", "play_end id=\(item.id)")
+                logQueueEvent("PLAY", "play_failed_all id=\(item.id) 再生が全試行で失敗、ack未送信（サーバーに残す）")
+                notifyQueuePlaybackFailed(id: item.id)
+                queueStatus = "自動受信：再生に失敗しました（\(attempts)/3）"
             }
-            if queueStatus == "自動受信：読み上げ中…" { queueStatus = "自動受信：待機中" }
         } catch {
             activity = nil
             logQueueEvent("SYNTH", "synth_error id=\(item.id) (\(attempts)回目) \(Self.describeError(error))")
