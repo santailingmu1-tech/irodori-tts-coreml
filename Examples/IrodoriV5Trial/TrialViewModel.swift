@@ -553,44 +553,6 @@ final class TrialViewModel: ObservableObject {
         }
     }
 
-    /// Start a queued line's playback (measure4c). The first
-    /// attempt uses the ducking category, exactly as before. What
-    /// measure4b showed: in the background that start can fail
-    /// with 560557684 (cannotInterruptOthers) — ducking asks to
-    /// lower another app's audio, which the system can refuse
-    /// from the background — and the line was then dropped
-    /// unheard.
-    ///
-    /// Fallback order (revised on the owner's word: the line does
-    /// not have to mix — outranking the other app just while it
-    /// plays is fine):
-    /// 1. priority shape (.playback / .spokenAudio / no options):
-    ///    the other app is interrupted for the duration of the
-    ///    line. Up to 2 attempts, 0.4 s apart.
-    /// 2. mix shape (the waiting category, .mixWithOthers): the
-    ///    line joins whatever is playing. Up to 3 attempts,
-    ///    0.4 s apart.
-    /// Every attempt logs its shape via startPlaybackOnce.
-    /// Returns true only when a player is actually playing.
-    private func playQueueClip(_ url: URL) async -> Bool {
-        if startPlaybackOnce(url, shape: .duck, attemptLabel: "試行1") == nil {
-            return true
-        }
-        for retry in 1...2 {
-            try? await Task.sleep(for: .milliseconds(400))
-            if startPlaybackOnce(url, shape: .priority, attemptLabel: "フォールバック試行\(retry)") == nil {
-                return true
-            }
-        }
-        for retry in 1...3 {
-            try? await Task.sleep(for: .milliseconds(400))
-            if startPlaybackOnce(url, shape: .mix, attemptLabel: "フォールバック試行\(retry + 2)") == nil {
-                return true
-            }
-        }
-        return false
-    }
-
     func stopPlayback() {
         player?.stop()
         player = nil
@@ -1714,7 +1676,8 @@ final class TrialViewModel: ObservableObject {
             markQueueProcessed(item.id)
             try? await client.ack(id: item.id)
             logQueueEvent("PLAY", "play_start id=\(item.id)")
-            let playStarted = await playQueueClip(clip.url)
+            play(clip.url)
+            let playStarted = player?.isPlaying == true
             queueLastPlayAt = Date()
             queueStatus = "自動受信：読み上げ中…"
             for _ in 0..<1200 {
