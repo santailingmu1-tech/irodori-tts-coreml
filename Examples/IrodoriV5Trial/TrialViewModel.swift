@@ -850,14 +850,16 @@ final class TrialViewModel: ObservableObject {
     /// as producing no audio at all, and the app is then suspended a
     /// few minutes after the last audible line even though the
     /// player still reports itself as playing — which is exactly the
-    /// failure seen on device. The signal is a 20 Hz sine wave
+    /// failure seen on device. The signal is a 10 Hz sine wave
     /// (amplitude 0.2): digitally non-zero, but below the audible
-    /// range and far below what the iPhone speaker can reproduce, so
-    /// it is not heard. A previous version used low-level white
-    /// noise (peaks around -48 dBFS); its high-frequency content was
-    /// audible as a hiss in a quiet room, so noise must not be used
-    /// here. One second at 44.1 kHz holds exactly 20 cycles of
-    /// 20 Hz, so the loop wraps with no seam.
+    /// range (20 Hz is the lower edge of hearing and can be felt
+    /// through earphones, so 10 Hz is used) and far below what the
+    /// iPhone speaker can reproduce, so it is not heard. A previous
+    /// version used low-level white noise (peaks around -48 dBFS);
+    /// its high-frequency content was audible as a hiss in a quiet
+    /// room, so noise must not be used here. One second at 44.1 kHz
+    /// holds exactly 10 cycles of 10 Hz, so the loop wraps with no
+    /// seam.
     private static let silentWAVData: Data = {
         let sampleRate: UInt32 = 44100
         let samples = Int(sampleRate) // 1 second, mono, 16-bit PCM
@@ -872,8 +874,8 @@ final class TrialViewModel: ObservableObject {
         text("fmt "); u32(16); u16(1); u16(1)
         u32(sampleRate); u32(sampleRate * 2); u16(2); u16(16)
         text("data"); u32(UInt32(samples * 2))
-        // 20 Hz sine wave, amplitude 0.2 (Int16 peak 6553).
-        let frequency = 20.0
+        // 10 Hz sine wave, amplitude 0.2 (Int16 peak 6553).
+        let frequency = 10.0
         let amplitude = 0.2 * 32767.0
         for i in 0..<samples {
             let phase = 2.0 * Double.pi * frequency * Double(i) / Double(sampleRate)
