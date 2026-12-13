@@ -334,6 +334,34 @@ private struct VoiceQueueSettingsView: View {
                 Text("新着はWebSocketで即時に受け取り、選択中の参照音声で自動で読み上げます（接続が切れた場合は数秒ごとの確認に自動で切り替わります）。自動受信がオンの間は、他のアプリを開いている間も裏で受信と読み上げを続けます（無音再生で動作を維持するため、バッテリー消費は増えます）。トークンはこの端末のキーチェーンにのみ保存されます。")
             }
             .disabled(model.busy)
+            Section {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("通常時の音量")
+                        Spacer()
+                        Text(String(format: "%.1f倍", model.queueGainNormal))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Slider(value: $model.queueGainNormal, in: 0.5...3.0, step: 0.1)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("他の音がある時の音量")
+                        Spacer()
+                        Text(String(format: "%.1f倍", model.queueGainOtherAudio))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Slider(value: $model.queueGainOtherAudio, in: 0.5...3.0, step: 0.1)
+                }
+            } header: {
+                Text("再生音量")
+            } footer: {
+                Text("読み上げの声の大きさです。「他の音がある時」は、動画など他のアプリの音が出ている時に自動で使われます（他のアプリの音を小さくするのではなく、声の方を大きくします）。設定はこの端末に保存されます。")
+            }
+            .onChange(of: model.queueGainNormal) { _, _ in model.saveQueueGainSettings() }
+            .onChange(of: model.queueGainOtherAudio) { _, _ in model.saveQueueGainSettings() }
             Section("状態") {
                 LabeledContent("接続方式") {
                     Text(model.queueTransportLabel)

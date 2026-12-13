@@ -108,6 +108,16 @@ final class TrialViewModel: ObservableObject {
     @Published var queueEnabled = false
     @Published var queueURLString = ""
     @Published var queueToken = ""
+    /// Playback volume multipliers for queued lines (measure4e,
+    /// Suzuki's proposal): two sliders on the auto-receive tab —
+    /// one for when nothing else is playing, one for when another
+    /// app's audio is running (isOtherAudioPlaying at play start).
+    /// The second is what lets a line sit on top of a video
+    /// without ducking the video: the line itself gets louder
+    /// instead of the other app getting quieter. Persisted in
+    /// UserDefaults; defaults 1.0 / 1.8 (see applyQueueUserGain).
+    @Published var queueGainNormal = 1.0
+    @Published var queueGainOtherAudio = 1.8
     @Published private(set) var queueStatus: String?
     @Published private(set) var queueTransportLabel = "ポーリング"
     private var queueWSLive = false {
@@ -178,9 +188,15 @@ final class TrialViewModel: ObservableObject {
         selectedReference = references.first { $0.id.uuidString == selected }
         queueEnabled = UserDefaults.standard.bool(forKey: "voiceQueueEnabled")
         queueURLString = UserDefaults.standard.string(forKey: "voiceQueueURL") ?? VoiceQueueClient.defaultURL
+        if let stored = UserDefaults.standard.object(forKey: "voiceQueueGainNormal") as? Double {
+            queueGainNormal = min(3.0, max(0.5, stored))
+        }
+        if let stored = UserDefaults.standard.object(forKey: "voiceQueueGainOtherAudio") as? Double {
+            queueGainOtherAudio = min(3.0, max(0.5, stored))
+        }
         queueToken = VoiceQueueKeychain.load() ?? ""
         restoreQueueEventLog()
-        logQueueEvent("LIFE", "アプリ起動 boot_id=\(bootID.uuidString) pid=\(bootPID) build=measure4d")
+        logQueueEvent("LIFE", "アプリ起動 boot_id=\(bootID.uuidString) pid=\(bootPID) build=measure4e")
         #if os(iOS)
         NotificationCenter.default.addObserver(
             forName: UIApplication.willTerminateNotification, object: nil, queue: .main
@@ -553,8 +569,10 @@ final class TrialViewModel: ObservableObject {
         }
     }
 
-    /// Start a queued line's playback (measure4d). The clip is
-    /// gain-normalized first (see normalizeQueueClipGain).
+    /// Start a queued line's playback (measure4e). The clip is
+    /// gain-normalized first (see normalizeQueueClipGain), then
+    /// the user's volume multiplier for the moment is applied
+    /// (see applyQueueUserGain).
     ///
     /// Attempt order depends on where the app is, because the
     /// measure4c field test settled what the background allows:
@@ -577,6 +595,7 @@ final class TrialViewModel: ObservableObject {
     /// Returns true only when a player is actually playing.
     private func playQueueClip(_ url: URL) async -> Bool {
         normalizeQueueClipGain(url)
+        applyQueueUserGain(url)
         let attempts: [(shape: PlaybackShape, label: String)] = queueForeground
             ? [(.duck, "試行1"),
                (.priority, "フォールバック試行1"), (.priority, "フォールバック試行2"),
@@ -659,6 +678,147 @@ final class TrialViewModel: ObservableObject {
             logQueueEvent("GAIN", "ピーク正規化適用 peak \(String(format: "%.1f", peakDB))dBFS → -1.0dBFS gain=+\(String(format: "%.1f", gainDB))dB")
         } catch {
             logQueueEvent("GAIN", "正規化失敗 (\(Self.describeError(error)))")
+        }
+    }
+
+    /// Apply the user's volume multiplier to a queue clip, after
+    /// peak normalization (measure4e, Suzuki's proposal). Two
+    /// sliders on the auto-receive tab set the multipliers, and
+    /// the one that applies is chosen by whether another app is
+    /// playing at the moment playback starts
+    /// (AVAudioSession.isOtherAudioPlaying):
+    ///
+    /// - otherAudio=false → queueGainNormal (default 1.0: the
+    ///   level verified in the measure4d field test — peak
+    ///   normalization only, nothing competes with the line, so
+    ///   no extra gain by default).
+    /// - otherAudio=true → queueGainOtherAudio (default 1.8,
+    ///   ≈ +5.1 dB: the measure4d mix plays still sat under a
+    ///   video's audio, and mix cannot duck the other side, so
+    ///   the line itself starts louder — the ducking-equivalent
+    ///   effect Suzuki asked for, from the other direction).
+    ///
+    /// Both sliders span 0.5–3.0 and persist in UserDefaults.
+    ///
+    /// Before the multiplier, a light compressor works on the
+    /// average level: the measure4d field test showed the peak
+    /// lever is spent (the synthesized clip already peaked at
+    /// -0.0 dBFS, so peak normalization applied 0 dB) while the
+    /// line still sounded small under a video — what was missing
+    /// is RMS, not peak. The compressor (threshold -18 dBFS,
+    /// 3:1, attack 5 ms / release 150 ms, envelope-follower)
+    /// pulls the peaks down, and makeup gain then restores the
+    /// original peak (capped at +8 dB), which raises everything
+    /// in between. After that the user multiplier applies, with
+    /// the tanh soft limiter above the 0.8 knee when the
+    /// multiplier is over 1 (peaks fold down instead of being
+    /// chopped flat; no hard clipping); a multiplier under 1 is
+    /// a plain linear attenuation on top of the compression.
+    /// The applied multiplier, the otherAudio verdict, the
+    /// makeup amount, the soft-limited sample count and the
+    /// RMS before/after go to [GAIN], so a measurement run can
+    /// tie the numbers to how the line actually sounded.
+    private func applyQueueUserGain(_ url: URL) {
+        #if os(iOS)
+        let otherAudio = AVAudioSession.sharedInstance().isOtherAudioPlaying
+        #else
+        let otherAudio = false
+        #endif
+        let gain = min(3.0, max(0.5, otherAudio ? queueGainOtherAudio : queueGainNormal))
+        let gainText = String(format: "%.1f", gain)
+        guard abs(gain - 1.0) > 0.001 else {
+            logQueueEvent("GAIN", "user_gain=\(gainText) (otherAudio=\(otherAudio)) スキップ（等倍）")
+            return
+        }
+        do {
+            var data = try Data(contentsOf: url)
+            guard data.count > 44 else {
+                logQueueEvent("GAIN", "user_gain=\(gainText) (otherAudio=\(otherAudio)) スキップ（ファイルが短い） bytes=\(data.count)")
+                return
+            }
+            let sampleCount = (data.count - 44) / 2
+            guard sampleCount > 0 else {
+                logQueueEvent("GAIN", "user_gain=\(gainText) (otherAudio=\(otherAudio)) スキップ（サンプルなし）")
+                return
+            }
+            // Work on a Double copy: the stage is compressor →
+            // user gain → soft limiter, with RMS measured at
+            // both ends for the [GAIN] line.
+            var samples = [Double](repeating: 0, count: sampleCount)
+            var peakBefore = 0.0
+            var sumSquares = 0.0
+            for index in 0..<sampleCount {
+                let offset = 44 + index * 2
+                let rawSample = Int16(bitPattern: UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8))
+                let v = Double(rawSample) / 32768.0
+                samples[index] = v
+                peakBefore = max(peakBefore, abs(v))
+                sumSquares += v * v
+            }
+            let rmsBefore = sqrt(sumSquares / Double(sampleCount))
+
+            // Light compressor: envelope follower (attack 5 ms,
+            // release 150 ms, sample rate read from the WAV
+            // header), 3:1 above -18 dBFS, then makeup gain
+            // restoring the original peak (capped at +8 dB).
+            let parsedRate = UInt32(data[24]) | (UInt32(data[25]) << 8) | (UInt32(data[26]) << 16) | (UInt32(data[27]) << 24)
+            let sampleRate = parsedRate > 0 ? Double(parsedRate) : 24000.0
+            let attack = exp(-1.0 / (0.005 * sampleRate))
+            let release = exp(-1.0 / (0.150 * sampleRate))
+            let threshold = pow(10.0, -18.0 / 20.0)
+            var envelope = 0.0
+            var peakAfterComp = 0.0
+            for index in 0..<sampleCount {
+                let magnitude = abs(samples[index])
+                let coefficient = magnitude > envelope ? attack : release
+                envelope = coefficient * envelope + (1.0 - coefficient) * magnitude
+                if envelope > threshold {
+                    samples[index] *= (threshold + (envelope - threshold) / 3.0) / envelope
+                }
+                peakAfterComp = max(peakAfterComp, abs(samples[index]))
+            }
+            var makeupDB = 0.0
+            if peakAfterComp > 0, peakBefore > peakAfterComp {
+                let makeup = min(peakBefore / peakAfterComp, pow(10.0, 8.0 / 20.0))
+                makeupDB = 20 * log10(makeup)
+                for index in 0..<sampleCount { samples[index] *= makeup }
+            }
+
+            // User multiplier; above the 0.8 knee a tanh soft
+            // limiter folds the peaks down (continuous with the
+            // linear region at the knee — value and slope both
+            // match — and asymptotic to full scale), so a
+            // multiplier over 1 never hard-clips.
+            let knee = 0.8
+            var softLimited = 0
+            var outSquares = 0.0
+            for index in 0..<sampleCount {
+                let v = samples[index] * gain
+                let magnitude = abs(v)
+                var out = v
+                if gain > 1.0, magnitude > knee {
+                    softLimited += 1
+                    out = (v < 0 ? -1.0 : 1.0)
+                        * (knee + (1.0 - knee) * tanh((magnitude - knee) / (1.0 - knee)))
+                }
+                samples[index] = out
+                outSquares += out * out
+            }
+            let rmsAfter = sqrt(outSquares / Double(sampleCount))
+
+            data.withUnsafeMutableBytes { raw in
+                let intSamples = raw.bindMemory(to: Int16.self)
+                for index in 0..<sampleCount {
+                    let scaled = (samples[index] * 32767.0).rounded()
+                    intSamples[44 / 2 + index] = Int16(max(-32767.0, min(32767.0, scaled)))
+                }
+            }
+            try data.write(to: url, options: .atomic)
+            let rmsBeforeDB = 20 * log10(max(rmsBefore, 1e-9))
+            let rmsAfterDB = 20 * log10(max(rmsAfter, 1e-9))
+            logQueueEvent("GAIN", "user_gain=\(gainText) (otherAudio=\(otherAudio)) applied comp makeup=+\(String(format: "%.1f", makeupDB))dB softLimited=\(softLimited)/\(sampleCount) rms=\(String(format: "%.1f", rmsBeforeDB))→\(String(format: "%.1f", rmsAfterDB))dBFS")
+        } catch {
+            logQueueEvent("GAIN", "user_gain=\(gainText) (otherAudio=\(otherAudio)) 適用失敗 (\(Self.describeError(error)))")
         }
     }
 
@@ -910,8 +1070,20 @@ final class TrialViewModel: ObservableObject {
     func saveQueueSettings() {
         UserDefaults.standard.set(queueEnabled, forKey: "voiceQueueEnabled")
         UserDefaults.standard.set(queueURLString, forKey: "voiceQueueURL")
+        UserDefaults.standard.set(queueGainNormal, forKey: "voiceQueueGainNormal")
+        UserDefaults.standard.set(queueGainOtherAudio, forKey: "voiceQueueGainOtherAudio")
         VoiceQueueKeychain.save(queueToken)
         updateQueuePolling()
+    }
+
+    /// Persist only the two volume multipliers (measure4e). The
+    /// sliders call this on every change; unlike saveQueueSettings
+    /// it must not reach updateQueuePolling — restarting the
+    /// receive machinery per slider tick would spam the event log
+    /// and drop the WebSocket for nothing.
+    func saveQueueGainSettings() {
+        UserDefaults.standard.set(queueGainNormal, forKey: "voiceQueueGainNormal")
+        UserDefaults.standard.set(queueGainOtherAudio, forKey: "voiceQueueGainOtherAudio")
     }
 
     /// Ask for local-notification permission from the auto-receive
