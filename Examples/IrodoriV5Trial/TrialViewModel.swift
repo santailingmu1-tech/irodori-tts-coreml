@@ -535,7 +535,7 @@ final class TrialViewModel: ObservableObject {
             player = audio
             playing = url
             #if os(iOS)
-            logQueueEvent("PLAY", "再生開始 \(attemptLabel) shape=\(shape.logName) 成功 (\(Self.playbackProbe()))")
+            logQueueEvent("PLAY", "再生開始 \(attemptLabel) shape=\(shape.logName) 成功 (\(Self.audioSessionSummary()))")
             #else
             logQueueEvent("PLAY", "再生開始 \(attemptLabel) shape=\(shape.logName) 成功")
             #endif
@@ -545,7 +545,7 @@ final class TrialViewModel: ObservableObject {
             // only the alert's localized text — the code of a failed
             // setActive decides which recovery can work at all.
             #if os(iOS)
-            logQueueEvent("PLAY", "再生開始 \(attemptLabel) shape=\(shape.logName) 失敗 (\(Self.describeError(error))) (\(Self.playbackProbe()))")
+            logQueueEvent("PLAY", "再生開始 \(attemptLabel) shape=\(shape.logName) 失敗 (\(Self.describeError(error))) (\(Self.audioSessionSummary()))")
             #else
             logQueueEvent("PLAY", "再生開始 \(attemptLabel) shape=\(shape.logName) 失敗 (\(Self.describeError(error)))")
             #endif
@@ -1156,19 +1156,6 @@ final class TrialViewModel: ObservableObject {
         let session = AVAudioSession.sharedInstance()
         let outputs = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
         return "cat=\(session.category.rawValue) mode=\(session.mode.rawValue) \(Self.categoryOptionsText(session.categoryOptions)) out=\(outputs) other=\(session.isOtherAudioPlaying)"
-    }
-
-    /// The session snapshot recorded on every [PLAY] attempt
-    /// (measure4c): the summary above (category / mode / options
-    /// actually in force, route, otherAudio) plus whether the
-    /// system currently wants secondary audio silenced. This is
-    /// the measurement hole measure4b left: its background
-    /// play_start failed with !int and the log held nothing about
-    /// the session at that instant, so whether other audio was
-    /// playing — the fact the !int reading turns on — was unknown.
-    private static func playbackProbe() -> String {
-        let session = AVAudioSession.sharedInstance()
-        return "\(audioSessionSummary()) silenced=\(session.secondaryAudioShouldBeSilenced)"
     }
 
     /// The waiting category (measure4b category split): .playback /
