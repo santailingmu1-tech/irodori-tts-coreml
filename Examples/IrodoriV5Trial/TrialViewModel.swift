@@ -180,7 +180,7 @@ final class TrialViewModel: ObservableObject {
         queueURLString = UserDefaults.standard.string(forKey: "voiceQueueURL") ?? VoiceQueueClient.defaultURL
         queueToken = VoiceQueueKeychain.load() ?? ""
         restoreQueueEventLog()
-        logQueueEvent("LIFE", "アプリ起動 boot_id=\(bootID.uuidString) pid=\(bootPID) build=measure4c")
+        logQueueEvent("LIFE", "アプリ起動 boot_id=\(bootID.uuidString) pid=\(bootPID) build=measure4d")
         #if os(iOS)
         NotificationCenter.default.addObserver(
             forName: UIApplication.willTerminateNotification, object: nil, queue: .main
@@ -553,42 +553,113 @@ final class TrialViewModel: ObservableObject {
         }
     }
 
-    /// Start a queued line's playback (measure4c). The first
-    /// attempt uses the ducking category, exactly as before. What
-    /// measure4b showed: in the background that start can fail
-    /// with 560557684 (cannotInterruptOthers) — ducking asks to
-    /// lower another app's audio, which the system can refuse
-    /// from the background — and the line was then dropped
-    /// unheard.
+    /// Start a queued line's playback (measure4d). The clip is
+    /// gain-normalized first (see normalizeQueueClipGain).
     ///
-    /// Fallback order (revised on the owner's word: the line does
-    /// not have to mix — outranking the other app just while it
-    /// plays is fine):
-    /// 1. priority shape (.playback / .spokenAudio / no options):
-    ///    the other app is interrupted for the duration of the
-    ///    line. Up to 2 attempts, 0.4 s apart.
-    /// 2. mix shape (the waiting category, .mixWithOthers): the
-    ///    line joins whatever is playing. Up to 3 attempts,
-    ///    0.4 s apart.
+    /// Attempt order depends on where the app is, because the
+    /// measure4c field test settled what the background allows:
+    /// all three background plays went through on mix only, while
+    /// duck and priority failed every time with 560557684
+    /// (!int) — even with otherAudio=false, so switching the
+    /// session to a non-mix category from the background appears
+    /// to be refused in itself, not just when another app is
+    /// playing.
+    ///
+    /// - Background: mix first (試行1). If mix fails, the
+    ///   remaining shapes are still tried as fallback —
+    ///   priority ×2, duck ×2, then mix ×2 again, 0.4 s apart —
+    ///   and a total failure returns false, which the caller
+    ///   turns into play_failed_all + local notification (the
+    ///   line is not acked).
+    /// - Foreground: the measure4c order, unchanged — duck
+    ///   first, then priority ×2, then mix ×3.
     /// Every attempt logs its shape via startPlaybackOnce.
     /// Returns true only when a player is actually playing.
     private func playQueueClip(_ url: URL) async -> Bool {
-        if startPlaybackOnce(url, shape: .duck, attemptLabel: "試行1") == nil {
-            return true
-        }
-        for retry in 1...2 {
-            try? await Task.sleep(for: .milliseconds(400))
-            if startPlaybackOnce(url, shape: .priority, attemptLabel: "フォールバック試行\(retry)") == nil {
-                return true
+        normalizeQueueClipGain(url)
+        let attempts: [(shape: PlaybackShape, label: String)] = queueForeground
+            ? [(.duck, "試行1"),
+               (.priority, "フォールバック試行1"), (.priority, "フォールバック試行2"),
+               (.mix, "フォールバック試行3"), (.mix, "フォールバック試行4"), (.mix, "フォールバック試行5")]
+            : [(.mix, "試行1"),
+               (.priority, "フォールバック試行1"), (.priority, "フォールバック試行2"),
+               (.duck, "フォールバック試行3"), (.duck, "フォールバック試行4"),
+               (.mix, "フォールバック試行5"), (.mix, "フォールバック試行6")]
+        for (index, attempt) in attempts.enumerated() {
+            if index > 0 {
+                try? await Task.sleep(for: .milliseconds(400))
             }
-        }
-        for retry in 1...3 {
-            try? await Task.sleep(for: .milliseconds(400))
-            if startPlaybackOnce(url, shape: .mix, attemptLabel: "フォールバック試行\(retry + 2)") == nil {
+            if startPlaybackOnce(url, shape: attempt.shape, attemptLabel: attempt.label) == nil {
                 return true
             }
         }
         return false
+    }
+
+    /// Peak-normalize a synthesized queue clip in place before
+    /// playback (measure4d). The measure4c plays that went
+    /// through on mix sounded quiet: mix is an equal blend (no
+    /// ducking of the other app, no priority for this one) and
+    /// the player already runs at its default volume of 1.0, so
+    /// the only lever left is the level of the WAV itself.
+    ///
+    /// The synthesized WAV is 16-bit PCM mono with the canonical
+    /// 44-byte header (IrodoriV5Audio.writeWAV). If its peak sits
+    /// below the target of -1 dBFS (0.891), every sample is
+    /// scaled by target/peak — a pure peak normalization, so the
+    /// loudest sample lands exactly on the target and clipping
+    /// is impossible by construction. Clips already at or above
+    /// the target are left untouched (never attenuated). The
+    /// reference audio is never passed through here. The applied
+    /// treatment and the measured peaks are logged to [GAIN] so a
+    /// measurement run can read what was done to each clip.
+    private func normalizeQueueClipGain(_ url: URL) {
+        do {
+            var data = try Data(contentsOf: url)
+            guard data.count > 44 else {
+                logQueueEvent("GAIN", "正規化スキップ（ファイルが短い） bytes=\(data.count)")
+                return
+            }
+            let sampleCount = (data.count - 44) / 2
+            guard sampleCount > 0 else {
+                logQueueEvent("GAIN", "正規化スキップ（サンプルなし）")
+                return
+            }
+            func readSample(_ index: Int) -> Int32 {
+                let offset = 44 + index * 2
+                let lo = UInt32(data[offset])
+                let hi = UInt32(data[offset + 1])
+                return Int32(Int16(bitPattern: UInt16(lo | (hi << 8))))
+            }
+            var peak: Int32 = 0
+            for index in 0..<sampleCount {
+                let magnitude = abs(readSample(index))
+                if magnitude > peak { peak = magnitude }
+            }
+            guard peak > 0 else {
+                logQueueEvent("GAIN", "正規化スキップ（無音クリップ）")
+                return
+            }
+            let peakDB = 20 * log10(Double(peak) / 32768.0)
+            let targetPeak = 0.891 // -1 dBFS
+            let gain = targetPeak / (Double(peak) / 32768.0)
+            guard gain > 1.0 else {
+                logQueueEvent("GAIN", "正規化なし peak=\(String(format: "%.1f", peakDB))dBFS（目標 -1dBFS 以上）")
+                return
+            }
+            data.withUnsafeMutableBytes { raw in
+                let samples = raw.bindMemory(to: Int16.self)
+                for index in 0..<sampleCount {
+                    let scaled = (Double(samples[44 / 2 + index]) * gain).rounded()
+                    samples[44 / 2 + index] = Int16(max(-32767.0, min(32767.0, scaled)))
+                }
+            }
+            try data.write(to: url, options: .atomic)
+            let gainDB = 20 * log10(gain)
+            logQueueEvent("GAIN", "ピーク正規化適用 peak \(String(format: "%.1f", peakDB))dBFS → -1.0dBFS gain=+\(String(format: "%.1f", gainDB))dB")
+        } catch {
+            logQueueEvent("GAIN", "正規化失敗 (\(Self.describeError(error)))")
+        }
     }
 
     func stopPlayback() {
