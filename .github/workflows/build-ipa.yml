@@ -1,0 +1,68 @@
+# Build unsigned IPA of IrodoriV5Trial for sideloading (SideStore).
+# Ready to be placed at .github/workflows/build-ipa.yml in the fork
+# (santailingmu1-tech/irodori-tts-coreml). Pushing this file triggers a build.
+# The finished IPA is attached to the GitHub Release tagged "ipa-latest"
+# so it can be downloaded without the Actions UI.
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-ipa.yml'
+      - 'Examples/**'
+      - 'Sources/**'
+      - 'Package.swift'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build IrodoriV5Trial (unsigned)
+        run: |
+          xcodebuild \
+            -project Examples/IrodoriV5Trial.xcodeproj \
+            -scheme IrodoriV5Trial \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DD \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        run: |
+          APP="build/DD/Build/Products/Release-iphoneos/IrodoriV5Trial.app"
+          test -d "$APP"
+          rm -rf Payload IrodoriV5Trial-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist"
+          zip -qry IrodoriV5Trial-unsigned.ipa Payload
+          ls -la IrodoriV5Trial-unsigned.ipa
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: IrodoriV5Trial-unsigned-ipa
+          path: IrodoriV5Trial-unsigned.ipa
+
+      - name: Publish IPA to release "ipa-latest"
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ipa-latest
+          name: Unsigned IPA (latest build)
+          prerelease: true
+          files: IrodoriV5Trial-unsigned.ipa
