@@ -2,6 +2,7 @@ import IrodoriTTSV5
 import AVFoundation
 import Security
 import SwiftUI
+import UserNotifications
 
 struct SynthesisHistory {
     struct Summary {
@@ -142,6 +143,12 @@ final class TrialViewModel: ObservableObject {
     /// (see recoverQueueKeepAliveWithRetry). Cancelled when a new
     /// interruption begins or auto-receive is turned off.
     private var keepAliveRecoveryTask: Task<Void, Never>?
+    /// Background-task assertion taken when an interruption begins
+    /// (measure4b), so the dense recovery retries after the
+    /// interruption ends have execution time to run in. Ended on
+    /// recovery success, on give-up, on foreground return, or by
+    /// the expiration handler.
+    private var recoveryBgTaskID: UIBackgroundTaskIdentifier = .invalid
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
     private var mediaResetObserver: NSObjectProtocol?
@@ -173,7 +180,7 @@ final class TrialViewModel: ObservableObject {
         queueURLString = UserDefaults.standard.string(forKey: "voiceQueueURL") ?? VoiceQueueClient.defaultURL
         queueToken = VoiceQueueKeychain.load() ?? ""
         restoreQueueEventLog()
-        logQueueEvent("LIFE", "アプリ起動 boot_id=\(bootID.uuidString) pid=\(bootPID) build=measure4a")
+        logQueueEvent("LIFE", "アプリ起動 boot_id=\(bootID.uuidString) pid=\(bootPID) build=measure4b")
         #if os(iOS)
         NotificationCenter.default.addObserver(
             forName: UIApplication.willTerminateNotification, object: nil, queue: .main
@@ -470,10 +477,11 @@ final class TrialViewModel: ObservableObject {
             // interrupting it: the other app (e.g. YouTube) keeps
             // playing at reduced volume under the spoken line and
             // comes back up when the line ends. Ducking applies to
-            // audible playback only; the keep-alive further below
-            // sets the plain category without options.
+            // audible playback only (measure4b category split): the
+            // waiting category used by the keep-alive carries
+            // .mixWithOthers and no ducking instead.
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+            try applyAudibleCategory(to: session)
             try session.setActive(true)
             audibleDuckApplied = true
             #endif
@@ -498,7 +506,8 @@ final class TrialViewModel: ObservableObject {
     }
 
     /// After an audible line ends, put the shared session back to
-    /// the plain category (no .duckOthers). The keep-alive loop is
+    /// the waiting category (.playback / .default /
+    /// [.mixWithOthers], no .duckOthers). The keep-alive loop is
     /// still "playing" at that point, and leaving the ducking
     /// category in place would keep other apps' audio ducked for as
     /// long as auto-receive stays on. Only needed while the
@@ -511,7 +520,7 @@ final class TrialViewModel: ObservableObject {
         guard keepAlivePlayer != nil else { return }
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .spokenAudio)
+            try applyWaitingCategory(to: session)
             try session.setActive(true)
         } catch {
             // measure4a: this restore is a keep-alive reactivation
@@ -741,12 +750,40 @@ final class TrialViewModel: ObservableObject {
         updateQueuePolling()
     }
 
+    /// Ask for local-notification permission from the auto-receive
+    /// tab (measure4b). The only notification the app sends is the
+    /// keep-alive recovery fallback: when every reactivation retry
+    /// after an interruption has failed, a local notification tells
+    /// the owner that background reception stopped, instead of the
+    /// app staying silently suspended until it is next opened.
+    func requestQueueNotificationPermission() {
+        #if os(iOS)
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { [weak self] granted, error in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let error {
+                    self.logQueueEvent("KA", "通知許可リクエスト失敗 (\(Self.describeError(error)))")
+                    self.queueStatus = "通知の許可に失敗しました（\(error.localizedDescription)）"
+                } else {
+                    self.logQueueEvent("KA", "通知許可リクエスト結果 granted=\(granted)")
+                    self.queueStatus = granted
+                        ? "通知を許可しました。復帰に失敗したときは通知で知らせます。"
+                        : "通知は許可されませんでした。復帰に失敗しても通知は出ません。"
+                }
+            }
+        }
+        #endif
+    }
+
     func setQueueForeground(_ active: Bool) {
         if queueForeground != active {
             logQueueEvent("LIFE", active ? "フォアグラウンドへ" : "バックグラウンドへ")
         }
         queueForeground = active
         applyQueueIdleTimer()
+        #if os(iOS)
+        if active { endRecoveryBackgroundTask(reason: "前面復帰") }
+        #endif
     }
 
     /// While auto-receive is on and the app is in front, keep the screen
@@ -765,31 +802,41 @@ final class TrialViewModel: ObservableObject {
     /// app and the queue polling below can keep running in the
     /// background. The keep-alive runs only while auto-receive is on and
     /// stops the moment it is turned off.
-    /// Starts the keep-alive loop. Returns true when a player is
-    /// playing afterwards; the interruption-recovery retry below
-    /// depends on this to decide whether to keep trying.
+    /// Starts the keep-alive loop under the waiting category.
+    /// Returns true when a player is playing afterwards; the
+    /// interruption-recovery retry below depends on this to decide
+    /// whether to keep trying.
+    ///
+    /// With `regeneratePlayer` (the recovery path, measure4b) any
+    /// existing player is discarded and a fresh one is created
+    /// even if the old one still claims to be playing: an
+    /// interruption that ran the microphone can leave the player
+    /// bound to a stale route/format, so a session that reactivates
+    /// is not proof that sound would actually come out. Whether
+    /// playback really started is verified (play() result and
+    /// isPlaying) and logged either way.
     @discardableResult
-    private func startQueueKeepAlive() -> Bool {
+    private func startQueueKeepAlive(regeneratePlayer: Bool = false) -> Bool {
         observeAudioInterruption()
         observeAudioRouteChange()
         observeMediaServicesReset()
         if let existing = keepAlivePlayer {
-            if existing.isPlaying { return true }
+            if existing.isPlaying, !regeneratePlayer { return true }
             existing.stop()
             keepAlivePlayer = nil
         }
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .spokenAudio)
+            try applyWaitingCategory(to: session)
             try session.setActive(true)
             let silent = try AVAudioPlayer(data: Self.silentWAVData)
             silent.numberOfLoops = -1
-            guard silent.play() else {
+            guard silent.play(), silent.isPlaying else {
                 logQueueEvent("KA", "キープアライブ開始失敗 (play() が false)")
                 return false
             }
             keepAlivePlayer = silent
-            logQueueEvent("KA", "キープアライブ開始 (\(Self.audioSessionSummary()))")
+            logQueueEvent("KA", "キープアライブ開始\(regeneratePlayer ? " (プレイヤー再生成)" : "") (\(Self.audioSessionSummary()))")
             return true
         } catch {
             // measure4a: log the full NSError chain (domain / code /
@@ -808,75 +855,188 @@ final class TrialViewModel: ObservableObject {
     private func stopQueueKeepAlive() {
         keepAliveRecoveryTask?.cancel()
         keepAliveRecoveryTask = nil
+        endRecoveryBackgroundTask(reason: "自動受信OFF")
         if keepAlivePlayer != nil { logQueueEvent("KA", "キープアライブ停止") }
         keepAlivePlayer?.stop()
         keepAlivePlayer = nil
     }
 
-    /// Restart the keep-alive after an interruption, retrying with a
-    /// short backoff until it is playing again.
+    /// Take the background-task assertion that keeps the process
+    /// runnable while an interruption recovery is in flight
+    /// (measure4b). It is taken when the interruption begins — by
+    /// the time it ends it can already be too late to ask — and
+    /// ended by endRecoveryBackgroundTask on success, give-up,
+    /// foreground return or auto-receive off. The expiration
+    /// handler ends the task immediately (endBackgroundTask is
+    /// thread-safe and must not wait for the main actor) and
+    /// clears the stored ID if it still refers to this task.
+    private func beginRecoveryBackgroundTask() {
+        guard recoveryBgTaskID == .invalid else { return }
+        var taskID: UIBackgroundTaskIdentifier = .invalid
+        taskID = UIApplication.shared.beginBackgroundTask(withName: "IrodoriKeepAliveRecovery") { [weak self] in
+            UIApplication.shared.endBackgroundTask(taskID)
+            Task { @MainActor [weak self] in
+                guard let self, self.recoveryBgTaskID == taskID else { return }
+                self.recoveryBgTaskID = .invalid
+                self.logQueueEvent("KA", "復帰用バックグラウンドタスク期限切れ (expirationで終了)")
+            }
+        }
+        recoveryBgTaskID = taskID
+        if taskID == .invalid {
+            logQueueEvent("KA", "復帰用バックグラウンドタスク取得失敗 (invalid) (\(Self.sessionProbe()))")
+        } else {
+            logQueueEvent("KA", "復帰用バックグラウンドタスク取得 (\(Self.sessionProbe()))")
+        }
+    }
+
+    private func endRecoveryBackgroundTask(reason: String) {
+        guard recoveryBgTaskID != .invalid else { return }
+        let taskID = recoveryBgTaskID
+        recoveryBgTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(taskID)
+        logQueueEvent("KA", "復帰用バックグラウンドタスク終了 (\(reason))")
+    }
+
+    /// One recovery attempt through an explicit re-application of
+    /// the waiting category followed by setActive (measure4b). Used
+    /// exactly once per recovery, when the plain retries have not
+    /// got through for several seconds: if the session's category
+    /// state was left inconsistent by the interruption, this is
+    /// the attempt that rewrites it. Returns true when the session
+    /// activated; the caller then rebuilds the player through
+    /// startQueueKeepAlive.
+    private func reactivateSessionWithCategoryReset() -> Bool {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            logQueueEvent("SESS", "待機カテゴリ再設定 (\(Self.audioSessionSummary()))")
+            try session.setActive(true)
+            logQueueEvent("KA", "カテゴリ再設定後の setActive 成功 (\(Self.audioSessionSummary()))")
+            return true
+        } catch {
+            logQueueEvent("KA", "カテゴリ再設定または setActive 失敗 (\(Self.describeError(error))) (\(Self.sessionProbe()))")
+            return false
+        }
+    }
+
+    /// Fallback when every recovery retry failed (measure4b): the
+    /// app is about to be suspended with background reception
+    /// stopped, so tell the owner with a local notification rather
+    /// than leaving the stop silent until the app is next opened.
+    /// Tapping the notification brings the app to the foreground,
+    /// where the keep-alive restarts through the normal path.
+    /// Permission is requested from the auto-receive tab
+    /// (requestQueueNotificationPermission); without it this only
+    /// logs.
+    private func notifyKeepAliveRecoveryFailed() {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { [weak self] settings in
+            guard settings.authorizationStatus == .authorized
+                    || settings.authorizationStatus == .provisional else {
+                Task { @MainActor [weak self] in
+                    self?.logQueueEvent("KA", "復帰失敗の通知を出せなかった (許可状態=\(settings.authorizationStatus.rawValue))")
+                }
+                return
+            }
+            let content = UNMutableNotificationContent()
+            content.title = "裏受信が停止しました"
+            content.body = "タップで再開してください。音声の割り込みから復帰できませんでした。"
+            content.sound = .default
+            let request = UNNotificationRequest(
+                identifier: "keepAliveRecoveryFailed-\(UUID().uuidString)",
+                content: content, trigger: nil)
+            center.add(request) { error in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let error {
+                        self.logQueueEvent("KA", "復帰失敗の通知に失敗 (\(Self.describeError(error)))")
+                    } else {
+                        self.logQueueEvent("KA", "復帰失敗をローカル通知で知らせた")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Restart the keep-alive after an interruption (measure4b
+    /// shape, following the measure4a measurement).
     ///
-    /// Measured on device (2026-12-13, twice): when another app's
-    /// audio input ends its interruption, the first attempt to
-    /// reactivate the session can fail ("Session activation
-    /// failed") because the interrupting app still holds the
-    /// session. The previous code tried exactly once, ~8 ms after
-    /// the "ended" notification; with nothing playing, the app lost
-    /// its audio background eligibility and iOS suspended it within
-    /// seconds — and once suspended, no later check (the polling
-    /// cycle's ensureQueueKeepAlive) ever runs to save it. So the
-    /// retries have to finish inside this handler's own task, while
-    /// the app still has its post-interruption grace period: try
-    /// immediately, then after 0.2 / 0.5 / 1 / 2 / 5 s (about 9 s of
-    /// persistence at most), stopping as soon as one attempt plays.
-    /// Every attempt is logged under [KA] with its retry number so
-    /// the next measurement run can verify the recovery from the
-    /// log alone.
+    /// What measure4a established on device: after another app's
+    /// audio interruption ended (shouldResume=true), every plain
+    /// setActive retry failed with the same NSError,
+    /// 560557684 = cannotInterruptOthers ("!int"), for as long as
+    /// the retries ran on schedule; the app then suspended during
+    /// the long final sleep of the old backoff ladder and stayed
+    /// silent until a foreground return. So this version:
     ///
-    /// measure4a adds measurement only (the retry shape is unchanged
-    /// on purpose, to keep the reproduction comparable): every
-    /// attempt records its planned offset versus its actual offset
-    /// (a suspended app's attempts fire late, all at once, after a
-    /// foreground return — the gap exposes the freeze) and the
-    /// session probe (backgroundTimeRemaining / isOtherAudioPlaying).
-    /// The "already playing" early return is logged for attempt 1
-    /// too; measure3 could not tell it apart from "never ran".
+    /// - relies on the category split (waiting = .playback /
+    ///   .default / [.mixWithOthers]) as the primary fix — the
+    ///   !int branch of the consultation's decision table;
+    /// - retries densely (every 0.4 s, timer-based, for up to
+    ///   ~25 s) instead of the sparse 0/0.2/0.5/1/2/5 s ladder,
+    ///   whose long sleeps gave the process time to be frozen
+    ///   mid-recovery;
+    /// - runs under the background-task assertion taken when the
+    ///   interruption began (beginRecoveryBackgroundTask), so the
+    ///   retries have execution time instead of depending on the
+    ///   post-interruption grace period alone;
+    /// - re-applies the waiting category explicitly once, after
+    ///   ~5 s of plain failures (reactivateSessionWithCategoryReset);
+    /// - rebuilds the keep-alive player on every attempt
+    ///   (startQueueKeepAlive(regeneratePlayer: true)) and only
+    ///   counts an attempt as success when playback is verified;
+    /// - if all attempts fail, posts the local-notification
+    ///   fallback (notifyKeepAliveRecoveryFailed) before giving up.
+    ///
+    /// Measurement from measure4a is kept: every attempt records
+    /// its planned versus actual offset (a frozen attempt fires
+    /// late, after a foreground return — the gap exposes the
+    /// freeze), the session probe (backgroundTimeRemaining /
+    /// isOtherAudioPlaying), and every setActive failure keeps its
+    /// full NSError chain via startQueueKeepAlive.
     private func recoverQueueKeepAliveWithRetry(reason: String) {
         guard queueEnabled else { return }
         keepAliveRecoveryTask?.cancel()
-        let delays: [Duration] = [.zero, .milliseconds(200), .milliseconds(500), .seconds(1), .seconds(2), .seconds(5)]
-        let total = delays.count
+        beginRecoveryBackgroundTask()
         keepAliveRecoveryTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let startedAt = Date()
-            var plannedOffset = 0.0
-            for attempt in 1...total {
-                let delay = delays[attempt - 1]
-                if delay != .zero {
-                    try? await Task.sleep(for: delay)
-                }
-                let delayComponents = delay.components
-                plannedOffset += Double(delayComponents.seconds) + Double(delayComponents.attoseconds) / 1e18
+            let intervalSeconds = 0.4
+            let maxSeconds = 25.0
+            let categoryResetAfterSeconds = 5.0
+            var attempt = 0
+            var categoryResetDone = false
+            while true {
                 if Task.isCancelled { return }
+                attempt += 1
                 let actualOffset = Date().timeIntervalSince(startedAt)
+                let plannedOffset = Double(attempt - 1) * intervalSeconds
                 let timing = "予定=+\(String(format: "%.1f", plannedOffset))s 実行=+\(String(format: "%.1f", actualOffset))s \(Self.sessionProbe())"
                 guard self.queueEnabled else {
-                    self.logQueueEvent("KA", "キープアライブ再開リトライ中止 (自動受信OFF, 試行\(attempt)/\(total), \(reason), \(timing))")
+                    self.logQueueEvent("KA", "キープアライブ再開リトライ中止 (自動受信OFF, 試行\(attempt), \(reason), \(timing))")
+                    self.endRecoveryBackgroundTask(reason: "自動受信OFF")
                     return
                 }
-                if let player = self.keepAlivePlayer, player.isPlaying {
-                    self.logQueueEvent("KA", "キープアライブ再開リトライ成功 (試行\(attempt)/\(total), \(reason), 再生中だったため再開不要, \(timing))")
+                let succeeded: Bool
+                if !categoryResetDone, actualOffset >= categoryResetAfterSeconds {
+                    categoryResetDone = true
+                    succeeded = self.reactivateSessionWithCategoryReset()
+                        && self.startQueueKeepAlive(regeneratePlayer: true)
+                } else {
+                    succeeded = self.startQueueKeepAlive(regeneratePlayer: true)
+                }
+                if succeeded {
+                    self.logQueueEvent("KA", "キープアライブ再開リトライ成功 (試行\(attempt), \(reason), \(timing))")
+                    self.endRecoveryBackgroundTask(reason: "復帰成功")
                     return
                 }
-                self.keepAlivePlayer?.stop()
-                self.keepAlivePlayer = nil
-                if self.startQueueKeepAlive() {
-                    self.logQueueEvent("KA", "キープアライブ再開リトライ成功 (試行\(attempt)/\(total), \(reason), \(timing))")
-                    return
-                }
-                self.logQueueEvent("KA", "キープアライブ再開リトライ失敗 (試行\(attempt)/\(total), \(reason), \(timing))")
+                self.logQueueEvent("KA", "キープアライブ再開リトライ失敗 (試行\(attempt), \(reason), \(timing))")
+                if Date().timeIntervalSince(startedAt) >= maxSeconds { break }
+                try? await Task.sleep(for: .milliseconds(400))
             }
-            self.logQueueEvent("KA", "キープアライブ再開リトライ打ち切り (全\(total)回失敗, \(reason), \(Self.sessionProbe()))")
+            self.logQueueEvent("KA", "キープアライブ再開リトライ打ち切り (全\(attempt)回失敗, \(reason), \(Self.sessionProbe()))")
+            self.notifyKeepAliveRecoveryFailed()
+            self.endRecoveryBackgroundTask(reason: "リトライ全滅")
         }
     }
 
@@ -917,13 +1077,73 @@ final class TrialViewModel: ObservableObject {
         return "\(raw)(\(name))"
     }
 
+    /// Category options by name, with the raw value, so a log line
+    /// shows the option set that was actually in force (measure4b:
+    /// the category options are the variable under test, and the
+    /// measure4a logs could not show them at all).
+    private static func categoryOptionsText(_ options: AVAudioSession.CategoryOptions) -> String {
+        var names: [String] = []
+        if options.contains(.mixWithOthers) { names.append("mixWithOthers") }
+        if options.contains(.duckOthers) { names.append("duckOthers") }
+        if options.contains(.allowBluetooth) { names.append("allowBluetooth") }
+        if options.contains(.defaultToSpeaker) { names.append("defaultToSpeaker") }
+        if options.contains(.interruptSpokenAudioAndMixWithOthers) { names.append("interruptSpokenAudioAndMix") }
+        if options.contains(.allowBluetoothA2DP) { names.append("allowBluetoothA2DP") }
+        if options.contains(.allowAirPlay) { names.append("allowAirPlay") }
+        if options.contains(.overrideMutedMicrophoneInterruption) { names.append("overrideMutedMic") }
+        return "opts=\(options.rawValue)[\(names.joined(separator: ","))]"
+    }
+
     /// Compact snapshot of the shared audio session, recorded at the
     /// moments that matter (keep-alive start, interruptions, route
     /// changes) so a log reader can see what the session looked like.
     private static func audioSessionSummary() -> String {
         let session = AVAudioSession.sharedInstance()
         let outputs = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
-        return "cat=\(session.category.rawValue) mode=\(session.mode.rawValue) out=\(outputs) other=\(session.isOtherAudioPlaying)"
+        return "cat=\(session.category.rawValue) mode=\(session.mode.rawValue) \(Self.categoryOptionsText(session.categoryOptions)) out=\(outputs) other=\(session.isOtherAudioPlaying)"
+    }
+
+    /// The waiting category (measure4b category split): .playback /
+    /// .default / [.mixWithOthers]. This is the category in force
+    /// whenever no audible line is playing — above all while the
+    /// keep-alive loop holds the session in the background.
+    ///
+    /// Why: the measured failure of measure4a was setActive
+    /// returning 560557684 (cannotInterruptOthers, "!int") on every
+    /// retry after another app's audio interruption ended, with
+    /// shouldResume=true. The pre-measure4b waiting category was
+    /// .playback / .spokenAudio with NO options, so reactivating
+    /// demanded interrupting whatever the system still treated as
+    /// the current session holder. .mixWithOthers declares that
+    /// this app mixes instead of interrupting, which is exactly
+    /// what the silent keep-alive does. .default mode replaces
+    /// .spokenAudio, whose voice-chat-like prioritisation is only
+    /// wanted for the audible line itself.
+    ///
+    /// The applied values are read back from the session and
+    /// logged whenever they actually change, so the log shows the
+    /// category/options in force after every change point.
+    private func applyWaitingCategory(to session: AVAudioSession) throws {
+        let changed = session.category != .playback
+            || session.mode != .default
+            || session.categoryOptions != [.mixWithOthers]
+        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        if changed {
+            logQueueEvent("SESS", "待機カテゴリ適用 (\(Self.audioSessionSummary()))")
+        }
+    }
+
+    /// The audible category: .playback / .spokenAudio /
+    /// [.duckOthers], applied only for the duration of an audible
+    /// line (see play(_:)) so other apps are ducked under the
+    /// spoken line and come back up afterwards. Kept separate from
+    /// the waiting category since measure4b: leaving .duckOthers
+    /// in force while waiting both kept other apps ducked and was
+    /// part of the category shape whose reactivation failed with
+    /// cannotInterruptOthers.
+    private func applyAudibleCategory(to session: AVAudioSession) throws {
+        try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        logQueueEvent("SESS", "可聴カテゴリ適用 (\(Self.audioSessionSummary()))")
     }
 
     private func observeAudioRouteChange() {
@@ -1017,6 +1237,13 @@ final class TrialViewModel: ObservableObject {
                     self.keepAliveRecoveryTask?.cancel()
                     self.keepAliveRecoveryTask = nil
                     self.logQueueEvent("SESS", "割り込み開始 userInfo[\(infoDump)] (\(Self.audioSessionSummary()))")
+                    // Take the background-task assertion now, while
+                    // the interruption is beginning (measure4b): the
+                    // recovery retries after it ends need execution
+                    // time, and once the app is idle in the
+                    // background the assertion may no longer be
+                    // granted in full.
+                    if self.queueEnabled { self.beginRecoveryBackgroundTask() }
                 case .ended:
                     let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume)
                     self.logQueueEvent("SESS", "割り込み終了 (shouldResume=\(shouldResume)) reason=\(reasonText) userInfo[\(infoDump)]")

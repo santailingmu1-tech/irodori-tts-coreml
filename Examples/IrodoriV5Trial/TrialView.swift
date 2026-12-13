@@ -325,6 +325,9 @@ private struct VoiceQueueSettingsView: View {
                 SecureField("トークン", text: $model.queueToken)
                 Button("設定を保存") { model.saveQueueSettings() }
                 Button("接続テスト") { model.testQueueConnection() }
+                #if os(iOS)
+                Button("復帰失敗時の通知を許可") { model.requestQueueNotificationPermission() }
+                #endif
             } header: {
                 Text("てての返事を自動で読み上げ")
             } footer: {
