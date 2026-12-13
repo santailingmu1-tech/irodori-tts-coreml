@@ -844,14 +844,20 @@ final class TrialViewModel: ObservableObject {
         }
     }
 
-    /// One second of near-silence as WAV data, looped by the keep-alive
-    /// player. The samples are deliberately NOT digital silence: a
-    /// very low level noise (peaks around -48 dBFS, inaudible in
-    /// practice) keeps the audio output non-zero. With an all-zero
-    /// loop the system can treat the app as producing no audio at
-    /// all, and the app is then suspended a few minutes after the
-    /// last audible line even though the player still reports itself
-    /// as playing — which is exactly the failure seen on device.
+    /// One second of "silent" audio as WAV data, looped by the
+    /// keep-alive player. The samples are deliberately NOT digital
+    /// silence: with an all-zero loop the system can treat the app
+    /// as producing no audio at all, and the app is then suspended a
+    /// few minutes after the last audible line even though the
+    /// player still reports itself as playing — which is exactly the
+    /// failure seen on device. The signal is a 20 Hz sine wave
+    /// (amplitude 0.2): digitally non-zero, but below the audible
+    /// range and far below what the iPhone speaker can reproduce, so
+    /// it is not heard. A previous version used low-level white
+    /// noise (peaks around -48 dBFS); its high-frequency content was
+    /// audible as a hiss in a quiet room, so noise must not be used
+    /// here. One second at 44.1 kHz holds exactly 20 cycles of
+    /// 20 Hz, so the loop wraps with no seam.
     private static let silentWAVData: Data = {
         let sampleRate: UInt32 = 44100
         let samples = Int(sampleRate) // 1 second, mono, 16-bit PCM
@@ -866,11 +872,12 @@ final class TrialViewModel: ObservableObject {
         text("fmt "); u32(16); u16(1); u16(1)
         u32(sampleRate); u32(sampleRate * 2); u16(2); u16(16)
         text("data"); u32(UInt32(samples * 2))
-        // Deterministic low-level noise (LCG), amplitude -128...127.
-        var state: UInt32 = 0x1234_5678
-        for _ in 0..<samples {
-            state = state &* 1_664_525 &+ 1_013_904_223
-            let value = Int16(Int32(state >> 24) - 128)
+        // 20 Hz sine wave, amplitude 0.2 (Int16 peak 6553).
+        let frequency = 20.0
+        let amplitude = 0.2 * 32767.0
+        for i in 0..<samples {
+            let phase = 2.0 * Double.pi * frequency * Double(i) / Double(sampleRate)
+            let value = Int16(amplitude * sin(phase))
             u16(UInt16(bitPattern: value))
         }
         return Data(bytes)
