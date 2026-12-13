@@ -138,6 +138,10 @@ final class TrialViewModel: ObservableObject {
     /// audible line (see play(_:)); cleared when the plain category
     /// is restored after the line ends.
     private var audibleDuckApplied = false
+    /// In-flight keep-alive recovery after an interruption ended
+    /// (see recoverQueueKeepAliveWithRetry). Cancelled when a new
+    /// interruption begins or auto-receive is turned off.
+    private var keepAliveRecoveryTask: Task<Void, Never>?
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
     private var mediaResetObserver: NSObjectProtocol?
@@ -751,11 +755,19 @@ final class TrialViewModel: ObservableObject {
     /// app and the queue polling below can keep running in the
     /// background. The keep-alive runs only while auto-receive is on and
     /// stops the moment it is turned off.
-    private func startQueueKeepAlive() {
+    /// Starts the keep-alive loop. Returns true when a player is
+    /// playing afterwards; the interruption-recovery retry below
+    /// depends on this to decide whether to keep trying.
+    @discardableResult
+    private func startQueueKeepAlive() -> Bool {
         observeAudioInterruption()
         observeAudioRouteChange()
         observeMediaServicesReset()
-        guard keepAlivePlayer == nil else { return }
+        if let existing = keepAlivePlayer {
+            if existing.isPlaying { return true }
+            existing.stop()
+            keepAlivePlayer = nil
+        }
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio)
@@ -764,21 +776,79 @@ final class TrialViewModel: ObservableObject {
             silent.numberOfLoops = -1
             guard silent.play() else {
                 logQueueEvent("KA", "キープアライブ開始失敗 (play() が false)")
-                return
+                return false
             }
             keepAlivePlayer = silent
             logQueueEvent("KA", "キープアライブ開始 (\(Self.audioSessionSummary()))")
+            return true
         } catch {
             logQueueEvent("KA", "キープアライブ開始失敗 (\(error.localizedDescription))")
             // Best effort: without the keep-alive the app still polls
             // whenever it is in the foreground.
+            return false
         }
     }
 
     private func stopQueueKeepAlive() {
+        keepAliveRecoveryTask?.cancel()
+        keepAliveRecoveryTask = nil
         if keepAlivePlayer != nil { logQueueEvent("KA", "キープアライブ停止") }
         keepAlivePlayer?.stop()
         keepAlivePlayer = nil
+    }
+
+    /// Restart the keep-alive after an interruption, retrying with a
+    /// short backoff until it is playing again.
+    ///
+    /// Measured on device (2026-12-13, twice): when another app's
+    /// audio input ends its interruption, the first attempt to
+    /// reactivate the session can fail ("Session activation
+    /// failed") because the interrupting app still holds the
+    /// session. The previous code tried exactly once, ~8 ms after
+    /// the "ended" notification; with nothing playing, the app lost
+    /// its audio background eligibility and iOS suspended it within
+    /// seconds — and once suspended, no later check (the polling
+    /// cycle's ensureQueueKeepAlive) ever runs to save it. So the
+    /// retries have to finish inside this handler's own task, while
+    /// the app still has its post-interruption grace period: try
+    /// immediately, then after 0.2 / 0.5 / 1 / 2 / 5 s (about 9 s of
+    /// persistence at most), stopping as soon as one attempt plays.
+    /// Every attempt is logged under [KA] with its retry number so
+    /// the next measurement run can verify the recovery from the
+    /// log alone.
+    private func recoverQueueKeepAliveWithRetry(reason: String) {
+        guard queueEnabled else { return }
+        keepAliveRecoveryTask?.cancel()
+        let delays: [Duration] = [.zero, .milliseconds(200), .milliseconds(500), .seconds(1), .seconds(2), .seconds(5)]
+        let total = delays.count
+        keepAliveRecoveryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            for attempt in 1...total {
+                let delay = delays[attempt - 1]
+                if delay != .zero {
+                    try? await Task.sleep(for: delay)
+                }
+                if Task.isCancelled { return }
+                guard self.queueEnabled else {
+                    self.logQueueEvent("KA", "キープアライブ再開リトライ中止 (自動受信OFF, 試行\(attempt)/\(total), \(reason))")
+                    return
+                }
+                if let player = self.keepAlivePlayer, player.isPlaying {
+                    if attempt > 1 {
+                        self.logQueueEvent("KA", "キープアライブ再開リトライ成功 (試行\(attempt)/\(total), \(reason))")
+                    }
+                    return
+                }
+                self.keepAlivePlayer?.stop()
+                self.keepAlivePlayer = nil
+                if self.startQueueKeepAlive() {
+                    self.logQueueEvent("KA", "キープアライブ再開リトライ成功 (試行\(attempt)/\(total), \(reason))")
+                    return
+                }
+                self.logQueueEvent("KA", "キープアライブ再開リトライ失敗 (試行\(attempt)/\(total), \(reason))")
+            }
+            self.logQueueEvent("KA", "キープアライブ再開リトライ打ち切り (全\(total)回失敗, \(reason))")
+        }
     }
 
     /// Compact snapshot of the shared audio session, recorded at the
@@ -848,8 +918,11 @@ final class TrialViewModel: ObservableObject {
     /// Another app's audio (a call, navigation, another player) can
     /// interrupt the audio session and silently stop the keep-alive,
     /// which would leave the app to be suspended in the background.
-    /// When the interruption ends, reactivate the session and restart
-    /// the silent player so background polling recovers on its own.
+    /// When the interruption ends, restart the silent player with
+    /// retries (recoverQueueKeepAliveWithRetry): a single immediate
+    /// attempt is not enough, because the session activation can
+    /// fail once right after the interruption and, with nothing
+    /// playing, the app is suspended before any later check runs.
     /// The polling task itself is never cancelled by an interruption,
     /// so it resumes fetching as soon as the app runs again.
     private func observeAudioInterruption() {
@@ -866,14 +939,16 @@ final class TrialViewModel: ObservableObject {
                 guard let self else { return }
                 switch type {
                 case .began:
+                    // A new interruption supersedes any recovery
+                    // still retrying from the previous one.
+                    self.keepAliveRecoveryTask?.cancel()
+                    self.keepAliveRecoveryTask = nil
                     self.logQueueEvent("SESS", "割り込み開始 (\(Self.audioSessionSummary()))")
                 case .ended:
                     let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume)
                     self.logQueueEvent("SESS", "割り込み終了 (shouldResume=\(shouldResume))")
                     guard self.queueEnabled else { return }
-                    self.keepAlivePlayer?.stop()
-                    self.keepAlivePlayer = nil
-                    self.startQueueKeepAlive()
+                    self.recoverQueueKeepAliveWithRetry(reason: "割り込み終了")
                     if !self.queueProcessing, self.player?.isPlaying != true {
                         self.queueStatus = "自動受信：音声の割り込みから復帰しました。"
                     }
