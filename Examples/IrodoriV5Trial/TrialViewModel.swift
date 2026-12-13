@@ -1661,6 +1661,48 @@ final class TrialViewModel: ObservableObject {
         return plain.date(from: string)
     }
 
+    /// Fallback when a queued line could not be played at all
+    /// (measure4c): every start attempt failed, so the line stays
+    /// un-acked on the server and the owner is told with a local
+    /// notification instead of the failure staying silent until
+    /// the app is next opened — the same fallback shape as the
+    /// keep-alive recovery failure (notifyKeepAliveRecoveryFailed),
+    /// extended to playback failures, which measure4b left with no
+    /// retry and no notification. Permission is requested from the
+    /// auto-receive tab (requestQueueNotificationPermission);
+    /// without it this only logs.
+    private func notifyQueuePlaybackFailed(id: String) {
+        #if os(iOS)
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { [weak self] settings in
+            guard settings.authorizationStatus == .authorized
+                    || settings.authorizationStatus == .provisional else {
+                Task { @MainActor [weak self] in
+                    self?.logQueueEvent("PLAY", "再生失敗の通知を出せなかった id=\(id) (許可状態=\(settings.authorizationStatus.rawValue))")
+                }
+                return
+            }
+            let content = UNMutableNotificationContent()
+            content.title = "裏受信が停止しました"
+            content.body = "タップで再開してください。届いた音声を再生できませんでした。"
+            content.sound = .default
+            let request = UNNotificationRequest(
+                identifier: "queuePlaybackFailed-\(UUID().uuidString)",
+                content: content, trigger: nil)
+            center.add(request) { error in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let error {
+                        self.logQueueEvent("PLAY", "再生失敗の通知に失敗 id=\(id) (\(Self.describeError(error)))")
+                    } else {
+                        self.logQueueEvent("PLAY", "再生失敗をローカル通知で知らせた id=\(id)")
+                    }
+                }
+            }
+        }
+        #endif
+    }
+
     private func processQueueItem(_ item: VoiceQueueClient.Item, client: VoiceQueueClient, route: String = "poll") async {
         logQueueEvent("QUEUE", "msg_received id=\(item.id) route=\(route) chars=\(item.text.count) state=\(queueForeground ? "fg" : "bg")")
         queueLastItemCreatedAt = Self.parseQueueTimestamp(item.created_at)
@@ -1696,25 +1738,44 @@ final class TrialViewModel: ObservableObject {
             metrics = result.metrics
             history.record(rtf: result.metrics.rtf, total: result.metrics.totalRTF)
             activity = nil
-            markQueueProcessed(item.id)
-            try? await client.ack(id: item.id)
             logQueueEvent("PLAY", "play_start id=\(item.id)")
+            // measure4c: the ack now means "playback actually
+            // started". measure4b acked before play_start, so the
+            // server recorded the line as consumed even when the
+            // audible setActive then failed with !int and nothing
+            // was heard — a delivered-but-silent line was invisible
+            // from the server side. Playback therefore goes first
+            // (with the duck → priority → mix fallback inside
+            // playQueueClip), and only a confirmed start is acked
+            // and marked processed. A line whose playback fails in
+            // every attempt is NOT acked: it stays on the server,
+            // the failure is logged explicitly, the local
+            // notification fallback fires, and the attempt counter
+            // above discards it after repeated failures so it
+            // cannot block the queue forever.
             let playStarted = await playQueueClip(clip.url)
             queueLastPlayAt = Date()
-            queueStatus = "自動受信：読み上げ中…"
-            for _ in 0..<1200 {
-                if player?.isPlaying != true { break }
-                try? await Task.sleep(for: .milliseconds(500))
-            }
-            restoreSessionAfterAudiblePlayback()
-            if !playStarted {
-                logQueueEvent("PLAY", "play_error id=\(item.id) 再生が開始されなかった")
-            } else if player?.isPlaying == true {
-                logQueueEvent("PLAY", "play_long id=\(item.id) 再生が10分を超えて継続中")
+            if playStarted {
+                markQueueProcessed(item.id)
+                try? await client.ack(id: item.id)
+                logQueueEvent("PLAY", "play_started id=\(item.id) ack送信（再生開始を確認）")
+                queueStatus = "自動受信：読み上げ中…"
+                for _ in 0..<1200 {
+                    if player?.isPlaying != true { break }
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
+                restoreSessionAfterAudiblePlayback()
+                if player?.isPlaying == true {
+                    logQueueEvent("PLAY", "play_long id=\(item.id) 再生が10分を超えて継続中")
+                } else {
+                    logQueueEvent("PLAY", "play_end id=\(item.id)")
+                }
+                if queueStatus == "自動受信：読み上げ中…" { queueStatus = "自動受信：待機中" }
             } else {
-                logQueueEvent("PLAY", "play_end id=\(item.id)")
+                logQueueEvent("PLAY", "play_failed_all id=\(item.id) 再生が全試行で失敗、ack未送信（サーバーに残す）")
+                notifyQueuePlaybackFailed(id: item.id)
+                queueStatus = "自動受信：再生に失敗しました（\(attempts)/3）"
             }
-            if queueStatus == "自動受信：読み上げ中…" { queueStatus = "自動受信：待機中" }
         } catch {
             activity = nil
             logQueueEvent("SYNTH", "synth_error id=\(item.id) (\(attempts)回目) \(Self.describeError(error))")
