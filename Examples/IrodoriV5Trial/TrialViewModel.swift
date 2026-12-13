@@ -116,8 +116,19 @@ final class TrialViewModel: ObservableObject {
     /// without ducking the video: the line itself gets louder
     /// instead of the other app getting quieter. Persisted in
     /// UserDefaults; defaults 1.0 / 1.8 (see applyQueueUserGain).
+    /// measure4f adds an output-volume linkage on top of the
+    /// other-audio multiplier (see volumeLinkFactor) and logs
+    /// every persisted change of these two values as [GAINSET]
+    /// (see persistQueueGains).
     @Published var queueGainNormal = 1.0
     @Published var queueGainOtherAudio = 1.8
+    /// The gain values last written to UserDefaults (measure4f).
+    /// persistQueueGains compares against these so a slider move
+    /// leaves a [GAINSET] trail — in the measure4e field session
+    /// the other-audio gain went from 2.5 to 2.3 between two
+    /// plays with no record of when or how it changed.
+    private var persistedGainNormal: Double?
+    private var persistedGainOtherAudio: Double?
     @Published private(set) var queueStatus: String?
     @Published private(set) var queueTransportLabel = "ポーリング"
     private var queueWSLive = false {
@@ -194,9 +205,11 @@ final class TrialViewModel: ObservableObject {
         if let stored = UserDefaults.standard.object(forKey: "voiceQueueGainOtherAudio") as? Double {
             queueGainOtherAudio = min(3.0, max(0.5, stored))
         }
+        persistedGainNormal = queueGainNormal
+        persistedGainOtherAudio = queueGainOtherAudio
         queueToken = VoiceQueueKeychain.load() ?? ""
         restoreQueueEventLog()
-        logQueueEvent("LIFE", "アプリ起動 boot_id=\(bootID.uuidString) pid=\(bootPID) build=measure4e")
+        logQueueEvent("LIFE", "アプリ起動 boot_id=\(bootID.uuidString) pid=\(bootPID) build=measure4f")
         #if os(iOS)
         NotificationCenter.default.addObserver(
             forName: UIApplication.willTerminateNotification, object: nil, queue: .main
@@ -569,7 +582,8 @@ final class TrialViewModel: ObservableObject {
         }
     }
 
-    /// Start a queued line's playback (measure4e). The clip is
+    /// Start a queued line's playback (measure4e; output-volume
+    /// linkage added in measure4f). The clip is
     /// gain-normalized first (see normalizeQueueClipGain), then
     /// the user's volume multiplier for the moment is applied
     /// (see applyQueueUserGain).
@@ -718,27 +732,65 @@ final class TrialViewModel: ObservableObject {
     /// makeup amount, the soft-limited sample count and the
     /// RMS before/after go to [GAIN], so a measurement run can
     /// tie the numbers to how the line actually sounded.
+    ///
+    /// measure4f (last patch, Suzuki's direction: look at both
+    /// the voice multiplier and the iPhone's volume, and set
+    /// the level so the line gets through): the session's
+    /// outputVolume is read at play start and recorded on every
+    /// [GAIN] line, and in the other-audio case the slider
+    /// multiplier is scaled by a volume-linkage factor (see
+    /// volumeLinkFactor): the louder the owner is listening,
+    /// the thicker the line is made. Scope decisions, made
+    /// deliberately:
+    ///
+    /// - Linkage applies only when otherAudio=true. With
+    ///   nothing else playing, the device volume already scales
+    ///   the line itself, so the verified measure4d baseline
+    ///   (peak normalization only) is left untouched.
+    /// - Linkage applies only when the slider asks for a boost
+    ///   (> 1.0). A slider at or below 1.0 is an explicit
+    ///   "keep it down" and is never overridden.
+    /// - The effective gain is clamped to the sliders' own
+    ///   range (0.5–3.0): 3.0 is where the measure4e field test
+    ///   measured audible distortion (softLimited 14.3%), so
+    ///   the linkage may approach that line but not cross it.
+    ///
+    /// Honest limit, recorded for the next judgment: the system
+    /// volume scales the other app and this line by the same
+    /// factor, so the linkage cannot change the true relative
+    /// level — it is a scene heuristic ("a scene where the
+    /// owner listens loudly gets a thicker line"), and the
+    /// logged outputVolume is what lets a field run judge
+    /// whether the heuristic actually helps.
     private func applyQueueUserGain(_ url: URL) {
         #if os(iOS)
-        let otherAudio = AVAudioSession.sharedInstance().isOtherAudioPlaying
+        let session = AVAudioSession.sharedInstance()
+        let otherAudio = session.isOtherAudioPlaying
+        let outputVolume = Double(session.outputVolume)
         #else
         let otherAudio = false
+        let outputVolume = 0.0
         #endif
-        let gain = min(3.0, max(0.5, otherAudio ? queueGainOtherAudio : queueGainNormal))
-        let gainText = String(format: "%.1f", gain)
+        let sliderGain = min(3.0, max(0.5, otherAudio ? queueGainOtherAudio : queueGainNormal))
+        let linkFactor = (otherAudio && sliderGain > 1.0) ? Self.volumeLinkFactor(outputVolume) : 1.0
+        let gain = min(3.0, max(0.5, sliderGain * linkFactor))
+        let gainText = String(format: "%.1f", sliderGain)
+        let volText = String(format: "%.2f", outputVolume)
+        let linkText = String(format: "x%.2f", linkFactor)
+        let effText = String(format: "%.2f", gain)
         guard abs(gain - 1.0) > 0.001 else {
-            logQueueEvent("GAIN", "user_gain=\(gainText) (otherAudio=\(otherAudio)) スキップ（等倍）")
+            logQueueEvent("GAIN", "user_gain=\(gainText) (otherAudio=\(otherAudio)) vol=\(volText) link=\(linkText) eff=\(effText) スキップ（等倍）")
             return
         }
         do {
             var data = try Data(contentsOf: url)
             guard data.count > 44 else {
-                logQueueEvent("GAIN", "user_gain=\(gainText) (otherAudio=\(otherAudio)) スキップ（ファイルが短い） bytes=\(data.count)")
+                logQueueEvent("GAIN", "user_gain=\(gainText) (otherAudio=\(otherAudio)) vol=\(volText) link=\(linkText) eff=\(effText) スキップ（ファイルが短い） bytes=\(data.count)")
                 return
             }
             let sampleCount = (data.count - 44) / 2
             guard sampleCount > 0 else {
-                logQueueEvent("GAIN", "user_gain=\(gainText) (otherAudio=\(otherAudio)) スキップ（サンプルなし）")
+                logQueueEvent("GAIN", "user_gain=\(gainText) (otherAudio=\(otherAudio)) vol=\(volText) link=\(linkText) eff=\(effText) スキップ（サンプルなし）")
                 return
             }
             // Work on a Double copy: the stage is compressor →
@@ -816,10 +868,23 @@ final class TrialViewModel: ObservableObject {
             try data.write(to: url, options: .atomic)
             let rmsBeforeDB = 20 * log10(max(rmsBefore, 1e-9))
             let rmsAfterDB = 20 * log10(max(rmsAfter, 1e-9))
-            logQueueEvent("GAIN", "user_gain=\(gainText) (otherAudio=\(otherAudio)) applied comp makeup=+\(String(format: "%.1f", makeupDB))dB softLimited=\(softLimited)/\(sampleCount) rms=\(String(format: "%.1f", rmsBeforeDB))→\(String(format: "%.1f", rmsAfterDB))dBFS")
+            logQueueEvent("GAIN", "user_gain=\(gainText) (otherAudio=\(otherAudio)) vol=\(volText) link=\(linkText) eff=\(effText) applied comp makeup=+\(String(format: "%.1f", makeupDB))dB softLimited=\(softLimited)/\(sampleCount) rms=\(String(format: "%.1f", rmsBeforeDB))→\(String(format: "%.1f", rmsAfterDB))dBFS")
         } catch {
-            logQueueEvent("GAIN", "user_gain=\(gainText) (otherAudio=\(otherAudio)) 適用失敗 (\(Self.describeError(error)))")
+            logQueueEvent("GAIN", "user_gain=\(gainText) (otherAudio=\(otherAudio)) vol=\(volText) link=\(linkText) eff=\(effText) 適用失敗 (\(Self.describeError(error)))")
         }
+    }
+
+    /// Output-volume linkage curve (measure4f). Flat ×1.0 at
+    /// outputVolume ≤ 0.5 — a quiet scene needs no help — then
+    /// a linear ramp to ×1.3 (≈ +2.3 dB) at outputVolume 1.0.
+    /// Deliberately gentle: the headroom measured in the field
+    /// is thin (2.3× → softLimited 3.7%, 2.5× → 4.8%, 3.0× →
+    /// 14.3% with audible distortion), so the linkage adds a
+    /// nudge on top of the owner's slider, never a leap, and
+    /// the caller clamps the product to the 3.0 ceiling.
+    private static func volumeLinkFactor(_ outputVolume: Double) -> Double {
+        let t = min(1.0, max(0.0, (outputVolume - 0.5) / 0.5))
+        return 1.0 + 0.3 * t
     }
 
     func stopPlayback() {
@@ -1070,8 +1135,7 @@ final class TrialViewModel: ObservableObject {
     func saveQueueSettings() {
         UserDefaults.standard.set(queueEnabled, forKey: "voiceQueueEnabled")
         UserDefaults.standard.set(queueURLString, forKey: "voiceQueueURL")
-        UserDefaults.standard.set(queueGainNormal, forKey: "voiceQueueGainNormal")
-        UserDefaults.standard.set(queueGainOtherAudio, forKey: "voiceQueueGainOtherAudio")
+        persistQueueGains()
         VoiceQueueKeychain.save(queueToken)
         updateQueuePolling()
     }
@@ -1082,8 +1146,31 @@ final class TrialViewModel: ObservableObject {
     /// receive machinery per slider tick would spam the event log
     /// and drop the WebSocket for nothing.
     func saveQueueGainSettings() {
-        UserDefaults.standard.set(queueGainNormal, forKey: "voiceQueueGainNormal")
-        UserDefaults.standard.set(queueGainOtherAudio, forKey: "voiceQueueGainOtherAudio")
+        persistQueueGains()
+    }
+
+    /// The single write path for the two gain values
+    /// (measure4f). Both save entry points funnel through here,
+    /// and whenever a value actually changes against the last
+    /// persisted one, the change is written to the diagnostic
+    /// log as [GAINSET] (e.g. "[GAINSET] otherAudio 2.5->2.3")
+    /// before the new value is stored — so a future field
+    /// session can always answer when a slider moved and from
+    /// what to what, instead of inferring it from the [GAIN]
+    /// lines of later plays as the measure4e session forced.
+    private func persistQueueGains() {
+        let normal = min(3.0, max(0.5, queueGainNormal))
+        let other = min(3.0, max(0.5, queueGainOtherAudio))
+        if let old = persistedGainNormal, abs(old - normal) > 0.0001 {
+            logQueueEvent("GAINSET", "normal \(String(format: "%.1f", old))->\(String(format: "%.1f", normal))")
+        }
+        if let old = persistedGainOtherAudio, abs(old - other) > 0.0001 {
+            logQueueEvent("GAINSET", "otherAudio \(String(format: "%.1f", old))->\(String(format: "%.1f", other))")
+        }
+        persistedGainNormal = normal
+        persistedGainOtherAudio = other
+        UserDefaults.standard.set(normal, forKey: "voiceQueueGainNormal")
+        UserDefaults.standard.set(other, forKey: "voiceQueueGainOtherAudio")
     }
 
     /// Ask for local-notification permission from the auto-receive

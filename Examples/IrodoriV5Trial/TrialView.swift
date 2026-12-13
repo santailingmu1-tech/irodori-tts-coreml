@@ -358,7 +358,7 @@ private struct VoiceQueueSettingsView: View {
             } header: {
                 Text("再生音量")
             } footer: {
-                Text("読み上げの声の大きさです。「他の音がある時」は、動画など他のアプリの音が出ている時に自動で使われます（他のアプリの音を小さくするのではなく、声の方を大きくします）。設定はこの端末に保存されます。")
+                Text("読み上げの声の大きさです。「他の音がある時」は、動画など他のアプリの音が出ている時に自動で使われます（他のアプリの音を小さくするのではなく、声の方を大きくします）。「他の音がある時」は、端末の音量が大きいほど声を少し厚くする連動が入ります（音量最大で最大約1.3倍まで）。設定はこの端末に保存されます。")
             }
             .onChange(of: model.queueGainNormal) { _, _ in model.saveQueueGainSettings() }
             .onChange(of: model.queueGainOtherAudio) { _, _ in model.saveQueueGainSettings() }
