@@ -471,57 +471,73 @@ final class TrialViewModel: ObservableObject {
             return
         }
         stopPlayback()
-        if let failure = startPlaybackOnce(url, useAudibleCategory: true, attemptLabel: "(手動再生)") {
+        if let failure = startPlaybackOnce(url, shape: .duck, attemptLabel: "(手動再生)") {
             alert = AlertMessage(text: failure.localizedDescription)
         }
     }
 
-    /// One playback-start attempt under an explicit category shape:
-    /// the audible category (.playback / .spokenAudio /
-    /// [.duckOthers], ducking other apps under the line) or the
-    /// waiting category (.playback / .default / [.mixWithOthers],
-    /// no ducking). Returns nil when a player is playing
-    /// afterwards, or the error that stopped the start.
+    /// The category shapes a playback start can take (measure4c):
+    /// - duck: .playback / .spokenAudio / [.duckOthers] — the
+    ///   other app keeps playing, turned down under the line.
+    /// - priority: .playback / .spokenAudio / no options —
+    ///   activating interrupts the other app for the duration of
+    ///   the line only, then gives the audio back.
+    /// - mix: .playback / .default / [.mixWithOthers] — the
+    ///   waiting category; the line joins whatever is playing at
+    ///   full volume.
+    private enum PlaybackShape {
+        case duck, priority, mix
+        var logName: String {
+            switch self {
+            case .duck: return "duck"
+            case .priority: return "priority"
+            case .mix: return "mix"
+            }
+        }
+    }
+
+    /// One playback-start attempt under an explicit category
+    /// shape. Returns nil when a player is playing afterwards, or
+    /// the error that stopped the start.
     ///
-    /// Every attempt is logged to [PLAY] with the session summary
-    /// (measure4c): measure4b's background playback failure — the
-    /// audible setActive returning 560557684 (!int) at play_start —
-    /// could not be read after the fact because the play lines
-    /// carried no session state at all, above all whether other
-    /// audio was playing at that moment. The probe now records the
-    /// category / mode / options actually in force, otherAudio and
-    /// secondaryAudioShouldBeSilenced on both success and failure.
+    /// Every attempt is logged to [PLAY] with the shape name and
+    /// the session summary (measure4c): measure4b's background
+    /// playback failure — the audible setActive returning
+    /// 560557684 (!int) at play_start — could not be read after
+    /// the fact because the play lines carried no session state at
+    /// all, above all whether other audio was playing at that
+    /// moment. The probe now records the category / mode /
+    /// options actually in force, otherAudio and
+    /// secondaryAudioShouldBeSilenced on both success and failure,
+    /// so the log shows which shape (duck / priority / mix)
+    /// finally got through.
     @discardableResult
-    private func startPlaybackOnce(_ url: URL, useAudibleCategory: Bool, attemptLabel: String) -> Error? {
+    private func startPlaybackOnce(_ url: URL, shape: PlaybackShape, attemptLabel: String) -> Error? {
         player?.stop()
         player = nil
         playing = nil
         do {
             #if os(iOS)
-            // Audible lines duck other apps' audio instead of
-            // interrupting it: the other app (e.g. YouTube) keeps
-            // playing at reduced volume under the spoken line and
-            // comes back up when the line ends. Ducking applies to
-            // the audible category only (measure4b category split):
-            // the waiting category carries .mixWithOthers and no
-            // ducking instead.
             let session = AVAudioSession.sharedInstance()
-            if useAudibleCategory {
+            switch shape {
+            case .duck:
                 try applyAudibleCategory(to: session)
-            } else {
+            case .priority:
+                try applyPriorityCategory(to: session)
+            case .mix:
                 try applyWaitingCategory(to: session)
             }
             try session.setActive(true)
-            audibleDuckApplied = useAudibleCategory
+            audibleDuckApplied = shape == .duck
             #endif
             let audio = try AVAudioPlayer(contentsOf: url)
             guard audio.play() else { throw IrodoriV5Error.input("音声を再生できませんでした。") }
             player = audio
             playing = url
             #if os(iOS)
-            logQueueEvent("PLAY", "再生開始 \(attemptLabel) 成功 (\(Self.playbackProbe()))")
+            logQueueEvent("PLAY", "再生開始 \(attemptLabel) shape=\(shape.logName) 成功 (\(Self.playbackProbe()))")
             #else
-            logQueueEvent("PLAY", "再生開始 \(attemptLabel) 成功")
+            logQueueEvent("PLAY", "再生開始 \(attemptLabel) shape=\(shape.logName) 成功")
             #endif
             return nil
         } catch {
@@ -529,35 +545,46 @@ final class TrialViewModel: ObservableObject {
             // only the alert's localized text — the code of a failed
             // setActive decides which recovery can work at all.
             #if os(iOS)
-            logQueueEvent("PLAY", "再生開始 \(attemptLabel) 失敗 (\(Self.describeError(error))) (\(Self.playbackProbe()))")
+            logQueueEvent("PLAY", "再生開始 \(attemptLabel) shape=\(shape.logName) 失敗 (\(Self.describeError(error))) (\(Self.playbackProbe()))")
             #else
-            logQueueEvent("PLAY", "再生開始 \(attemptLabel) 失敗 (\(Self.describeError(error)))")
+            logQueueEvent("PLAY", "再生開始 \(attemptLabel) shape=\(shape.logName) 失敗 (\(Self.describeError(error)))")
             #endif
             return error
         }
     }
 
     /// Start a queued line's playback (measure4c). The first
-    /// attempt uses the audible (ducking) category, exactly as
-    /// before. What measure4b showed: in the background that
-    /// start can fail with 560557684 (cannotInterruptOthers) —
-    /// ducking asks to lower another app's audio, which the
-    /// system can refuse from the background — and the line was
-    /// then dropped unheard. So on failure this retries under the
-    /// waiting category (.playback / .default / [.mixWithOthers]):
-    /// ducking is lost, but the line mixes over whatever is
-    /// playing instead of not sounding at all. Up to 3 retries,
-    /// 0.4 s apart; every attempt logs its category and the
-    /// session probe via startPlaybackOnce, so the log shows
-    /// which shape finally got through. Returns true only when a
-    /// player is actually playing.
+    /// attempt uses the ducking category, exactly as before. What
+    /// measure4b showed: in the background that start can fail
+    /// with 560557684 (cannotInterruptOthers) — ducking asks to
+    /// lower another app's audio, which the system can refuse
+    /// from the background — and the line was then dropped
+    /// unheard.
+    ///
+    /// Fallback order (revised on the owner's word: the line does
+    /// not have to mix — outranking the other app just while it
+    /// plays is fine):
+    /// 1. priority shape (.playback / .spokenAudio / no options):
+    ///    the other app is interrupted for the duration of the
+    ///    line. Up to 2 attempts, 0.4 s apart.
+    /// 2. mix shape (the waiting category, .mixWithOthers): the
+    ///    line joins whatever is playing. Up to 3 attempts,
+    ///    0.4 s apart.
+    /// Every attempt logs its shape via startPlaybackOnce.
+    /// Returns true only when a player is actually playing.
     private func playQueueClip(_ url: URL) async -> Bool {
-        if startPlaybackOnce(url, useAudibleCategory: true, attemptLabel: "試行1 (可聴カテゴリ)") == nil {
+        if startPlaybackOnce(url, shape: .duck, attemptLabel: "試行1") == nil {
             return true
+        }
+        for retry in 1...2 {
+            try? await Task.sleep(for: .milliseconds(400))
+            if startPlaybackOnce(url, shape: .priority, attemptLabel: "フォールバック試行\(retry)") == nil {
+                return true
+            }
         }
         for retry in 1...3 {
             try? await Task.sleep(for: .milliseconds(400))
-            if startPlaybackOnce(url, useAudibleCategory: false, attemptLabel: "フォールバック試行\(retry) (待機カテゴリ)") == nil {
+            if startPlaybackOnce(url, shape: .mix, attemptLabel: "フォールバック試行\(retry + 2)") == nil {
                 return true
             }
         }
@@ -1225,6 +1252,20 @@ final class TrialViewModel: ObservableObject {
         logQueueEvent("SESS", "可聴カテゴリ適用 (\(Self.audioSessionSummary()))")
     }
 
+    /// The priority category: .playback / .spokenAudio / no
+    /// options (measure4c). With neither .duckOthers nor
+    /// .mixWithOthers declared, activating this session
+    /// interrupts other apps' audio for the duration of the line
+    /// and hands it back when the line ends. The owner accepted —
+    /// in fact preferred — this over always mixing: the line only
+    /// has to outrank other audio while it plays, it does not have
+    /// to blend with it. Used as the first fallback shape when a
+    /// ducking start is refused (see playQueueClip).
+    private func applyPriorityCategory(to session: AVAudioSession) throws {
+        try session.setCategory(.playback, mode: .spokenAudio, options: [])
+        logQueueEvent("SESS", "優先カテゴリ適用 (\(Self.audioSessionSummary()))")
+    }
+
     private func observeAudioRouteChange() {
         guard routeChangeObserver == nil else { return }
         routeChangeObserver = NotificationCenter.default.addObserver(
@@ -1724,7 +1765,8 @@ final class TrialViewModel: ObservableObject {
             // the failure is logged explicitly, the local
             // notification fallback fires, and the attempt counter
             // above discards it after repeated failures so it
-            // cannot block the queue forever.
+            // cannot block the queue forever. (The fallback inside
+            // playQueueClip tries the priority shape, then mix.)
             let playStarted = await playQueueClip(clip.url)
             queueLastPlayAt = Date()
             if playStarted {
