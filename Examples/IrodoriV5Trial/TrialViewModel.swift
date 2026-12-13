@@ -109,12 +109,14 @@ final class TrialViewModel: ObservableObject {
     @Published var queueToken = ""
     @Published private(set) var queueStatus: String?
     @Published private(set) var queueLastFetchAt: Date?
+    @Published private(set) var queueLastSynthAt: Date?
     @Published private(set) var queueLastPlayAt: Date?
     private var queueTask: Task<Void, Never>?
     private var queueForeground = true
     private var queueProcessing = false
     #if os(iOS)
     private var keepAlivePlayer: AVAudioPlayer?
+    private var interruptionObserver: NSObjectProtocol?
     #endif
 
     private let documents: URL
@@ -518,6 +520,7 @@ final class TrialViewModel: ObservableObject {
     /// background. The keep-alive runs only while auto-receive is on and
     /// stops the moment it is turned off.
     private func startQueueKeepAlive() {
+        observeAudioInterruption()
         guard keepAlivePlayer == nil else { return }
         do {
             let session = AVAudioSession.sharedInstance()
@@ -536,6 +539,35 @@ final class TrialViewModel: ObservableObject {
     private func stopQueueKeepAlive() {
         keepAlivePlayer?.stop()
         keepAlivePlayer = nil
+    }
+
+    /// Another app's audio (a call, navigation, another player) can
+    /// interrupt the audio session and silently stop the keep-alive,
+    /// which would leave the app to be suspended in the background.
+    /// When the interruption ends, reactivate the session and restart
+    /// the silent player so background polling recovers on its own.
+    /// The polling task itself is never cancelled by an interruption,
+    /// so it resumes fetching as soon as the app runs again.
+    private func observeAudioInterruption() {
+        guard interruptionObserver == nil else { return }
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            guard let number = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber,
+                  let type = AVAudioSession.InterruptionType(rawValue: number.uintValue),
+                  type == .ended else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.queueEnabled else { return }
+                self.keepAlivePlayer?.stop()
+                self.keepAlivePlayer = nil
+                self.startQueueKeepAlive()
+                if !self.queueProcessing, self.player?.isPlaying != true {
+                    self.queueStatus = "自動受信：音声の割り込みから復帰しました。"
+                }
+            }
+        }
     }
 
     /// One second of silence as WAV data, looped by the keep-alive player.
@@ -680,6 +712,7 @@ final class TrialViewModel: ObservableObject {
                                           seed: seed, reference: selectedReference)
             let result = try await engine.synthesize(request)
             let clip = try await saveClip(result, style: request.style, previous: currentClip?.url)
+            queueLastSynthAt = Date()
             currentClip = clip
             metrics = result.metrics
             history.record(rtf: result.metrics.rtf, total: result.metrics.totalRTF)

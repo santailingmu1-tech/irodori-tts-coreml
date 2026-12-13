@@ -337,6 +337,12 @@ private struct VoiceQueueSettingsView: View {
                         }
                         .font(.footnote)
                     }
+                    if let synthesized = model.queueLastSynthAt {
+                        LabeledContent("最終合成完了") {
+                            Text(synthesized, format: .dateTime.hour().minute().second())
+                        }
+                        .font(.footnote)
+                    }
                     if let played = model.queueLastPlayAt {
                         LabeledContent("最終再生開始") {
                             Text(played, format: .dateTime.hour().minute().second())
