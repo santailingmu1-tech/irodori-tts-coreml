@@ -173,7 +173,7 @@ final class TrialViewModel: ObservableObject {
         queueURLString = UserDefaults.standard.string(forKey: "voiceQueueURL") ?? VoiceQueueClient.defaultURL
         queueToken = VoiceQueueKeychain.load() ?? ""
         restoreQueueEventLog()
-        logQueueEvent("LIFE", "アプリ起動 boot_id=\(bootID.uuidString) pid=\(bootPID)")
+        logQueueEvent("LIFE", "アプリ起動 boot_id=\(bootID.uuidString) pid=\(bootPID) build=measure4a")
         #if os(iOS)
         NotificationCenter.default.addObserver(
             forName: UIApplication.willTerminateNotification, object: nil, queue: .main
@@ -481,7 +481,13 @@ final class TrialViewModel: ObservableObject {
             guard audio.play() else { throw IrodoriV5Error.input("音声を再生できませんでした。") }
             player = audio
             playing = url
-        } catch { alert = AlertMessage(text: error.localizedDescription) }
+        } catch {
+            // measure4a: the audible path's setCategory / setActive
+            // failures land here; keep the full NSError in the event
+            // log, not only the alert's localized text.
+            logQueueEvent("PLAY", "再生開始失敗 (\(Self.describeError(error)))")
+            alert = AlertMessage(text: error.localizedDescription)
+        }
     }
 
     func stopPlayback() {
@@ -508,6 +514,10 @@ final class TrialViewModel: ObservableObject {
             try session.setCategory(.playback, mode: .spokenAudio)
             try session.setActive(true)
         } catch {
+            // measure4a: this restore is a keep-alive reactivation
+            // path too; log the full NSError instead of staying
+            // silent, like every other setActive failure point.
+            logQueueEvent("KA", "再生後のセッション復旧失敗 (\(Self.describeError(error)))")
             // Best effort: the next keep-alive restart reapplies the
             // plain category anyway.
         }
@@ -782,7 +792,13 @@ final class TrialViewModel: ObservableObject {
             logQueueEvent("KA", "キープアライブ開始 (\(Self.audioSessionSummary()))")
             return true
         } catch {
-            logQueueEvent("KA", "キープアライブ開始失敗 (\(error.localizedDescription))")
+            // measure4a: log the full NSError chain (domain / code /
+            // description), not just the localized description — the
+            // code of a failed setActive (e.g. cannotStartPlaying vs
+            // insufficientPriority) decides which recovery strategy
+            // can work at all, and "Session activation failed" alone
+            // does not distinguish them.
+            logQueueEvent("KA", "キープアライブ開始失敗 (\(Self.describeError(error))) (\(Self.sessionProbe()))")
             // Best effort: without the keep-alive the app still polls
             // whenever it is in the foreground.
             return false
@@ -816,6 +832,15 @@ final class TrialViewModel: ObservableObject {
     /// Every attempt is logged under [KA] with its retry number so
     /// the next measurement run can verify the recovery from the
     /// log alone.
+    ///
+    /// measure4a adds measurement only (the retry shape is unchanged
+    /// on purpose, to keep the reproduction comparable): every
+    /// attempt records its planned offset versus its actual offset
+    /// (a suspended app's attempts fire late, all at once, after a
+    /// foreground return — the gap exposes the freeze) and the
+    /// session probe (backgroundTimeRemaining / isOtherAudioPlaying).
+    /// The "already playing" early return is logged for attempt 1
+    /// too; measure3 could not tell it apart from "never ran".
     private func recoverQueueKeepAliveWithRetry(reason: String) {
         guard queueEnabled else { return }
         keepAliveRecoveryTask?.cancel()
@@ -823,32 +848,73 @@ final class TrialViewModel: ObservableObject {
         let total = delays.count
         keepAliveRecoveryTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            let startedAt = Date()
+            var plannedOffset = 0.0
             for attempt in 1...total {
                 let delay = delays[attempt - 1]
                 if delay != .zero {
                     try? await Task.sleep(for: delay)
                 }
+                let delayComponents = delay.components
+                plannedOffset += Double(delayComponents.seconds) + Double(delayComponents.attoseconds) / 1e18
                 if Task.isCancelled { return }
+                let actualOffset = Date().timeIntervalSince(startedAt)
+                let timing = "予定=+\(String(format: "%.1f", plannedOffset))s 実行=+\(String(format: "%.1f", actualOffset))s \(Self.sessionProbe())"
                 guard self.queueEnabled else {
-                    self.logQueueEvent("KA", "キープアライブ再開リトライ中止 (自動受信OFF, 試行\(attempt)/\(total), \(reason))")
+                    self.logQueueEvent("KA", "キープアライブ再開リトライ中止 (自動受信OFF, 試行\(attempt)/\(total), \(reason), \(timing))")
                     return
                 }
                 if let player = self.keepAlivePlayer, player.isPlaying {
-                    if attempt > 1 {
-                        self.logQueueEvent("KA", "キープアライブ再開リトライ成功 (試行\(attempt)/\(total), \(reason))")
-                    }
+                    self.logQueueEvent("KA", "キープアライブ再開リトライ成功 (試行\(attempt)/\(total), \(reason), 再生中だったため再開不要, \(timing))")
                     return
                 }
                 self.keepAlivePlayer?.stop()
                 self.keepAlivePlayer = nil
                 if self.startQueueKeepAlive() {
-                    self.logQueueEvent("KA", "キープアライブ再開リトライ成功 (試行\(attempt)/\(total), \(reason))")
+                    self.logQueueEvent("KA", "キープアライブ再開リトライ成功 (試行\(attempt)/\(total), \(reason), \(timing))")
                     return
                 }
-                self.logQueueEvent("KA", "キープアライブ再開リトライ失敗 (試行\(attempt)/\(total), \(reason))")
+                self.logQueueEvent("KA", "キープアライブ再開リトライ失敗 (試行\(attempt)/\(total), \(reason), \(timing))")
             }
-            self.logQueueEvent("KA", "キープアライブ再開リトライ打ち切り (全\(total)回失敗, \(reason))")
+            self.logQueueEvent("KA", "キープアライブ再開リトライ打ち切り (全\(total)回失敗, \(reason), \(Self.sessionProbe()))")
         }
+    }
+
+    /// Probe values recorded with every keep-alive recovery attempt
+    /// (measure4a): how much background execution time the system
+    /// currently grants, and whether another app is playing audio
+    /// right now. Together with the NSError code of a failed
+    /// setActive, these decide which recovery strategy can work.
+    private static func sessionProbe() -> String {
+        let session = AVAudioSession.sharedInstance()
+        let remaining = UIApplication.shared.backgroundTimeRemaining
+        let remainingText = remaining > 1e8 ? "inf" : String(format: "%.1fs", remaining)
+        return "bgRemaining=\(remainingText) otherAudio=\(session.isOtherAudioPlaying)"
+    }
+
+    /// Full dump of an interruption notification's userInfo, keys
+    /// sorted so two dumps can be diffed at a glance (measure4a).
+    private static func interruptionInfoDump(_ userInfo: [AnyHashable: Any]?) -> String {
+        guard let userInfo, !userInfo.isEmpty else { return "(empty)" }
+        return userInfo
+            .sorted { String(describing: $0.key) < String(describing: $1.key) }
+            .map { "\(String(describing: $0.key))=\(String(describing: $0.value))" }
+            .joined(separator: " ")
+    }
+
+    /// The iOS 14.5+ interruption reason, named. Raw values:
+    /// 0 = default, 1 = appWasSuspended, 2 = builtInMicMuted.
+    /// "absent" when the system did not send one (measure4a).
+    private static func interruptionReasonText(_ userInfo: [AnyHashable: Any]?) -> String {
+        guard let raw = (userInfo?[AVAudioSessionInterruptionReasonKey] as? NSNumber)?.uintValue else { return "absent" }
+        let name: String
+        switch raw {
+        case 0: name = "default"
+        case 1: name = "appWasSuspended"
+        case 2: name = "builtInMicMuted"
+        default: name = "unknown"
+        }
+        return "\(raw)(\(name))"
     }
 
     /// Compact snapshot of the shared audio session, recorded at the
@@ -935,6 +1001,13 @@ final class TrialViewModel: ObservableObject {
             guard let number = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber,
                   let type = AVAudioSession.InterruptionType(rawValue: number.uintValue) else { return }
             let optionsRaw = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? NSNumber)?.uintValue ?? 0
+            // measure4a: keep the full userInfo, not just the parsed
+            // fields — the recovery strategy branches on what the
+            // system actually sent (shouldResume, and on iOS 14.5+
+            // the interruption reason), and parsed-only logging has
+            // hidden surprises before.
+            let infoDump = Self.interruptionInfoDump(note.userInfo)
+            let reasonText = Self.interruptionReasonText(note.userInfo)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 switch type {
@@ -943,10 +1016,10 @@ final class TrialViewModel: ObservableObject {
                     // still retrying from the previous one.
                     self.keepAliveRecoveryTask?.cancel()
                     self.keepAliveRecoveryTask = nil
-                    self.logQueueEvent("SESS", "割り込み開始 (\(Self.audioSessionSummary()))")
+                    self.logQueueEvent("SESS", "割り込み開始 userInfo[\(infoDump)] (\(Self.audioSessionSummary()))")
                 case .ended:
                     let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume)
-                    self.logQueueEvent("SESS", "割り込み終了 (shouldResume=\(shouldResume))")
+                    self.logQueueEvent("SESS", "割り込み終了 (shouldResume=\(shouldResume)) reason=\(reasonText) userInfo[\(infoDump)]")
                     guard self.queueEnabled else { return }
                     self.recoverQueueKeepAliveWithRetry(reason: "割り込み終了")
                     if !self.queueProcessing, self.player?.isPlaying != true {
