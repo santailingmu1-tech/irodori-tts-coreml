@@ -1,0 +1,65 @@
+# Build unsigned IPA of TeteTalkRecorder (voice recorder with silence
+# auto-stop) for sideloading (SideStore). Independent from the Irodori app:
+# separate project, separate workflow, separate release tag.
+name: Build TeteTalkRecorder IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-recorder-ipa.yml'
+      - 'TeteTalkRecorder/**'
+      - 'TeteTalkRecorder.xcodeproj/**'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build TeteTalkRecorder (unsigned)
+        run: |
+          xcodebuild \
+            -project TeteTalkRecorder.xcodeproj \
+            -scheme TeteTalkRecorder \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DD \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        run: |
+          APP="build/DD/Build/Products/Release-iphoneos/TeteTalkRecorder.app"
+          test -d "$APP"
+          rm -rf Payload TeteTalkRecorder-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist"
+          zip -qry TeteTalkRecorder-unsigned.ipa Payload
+          ls -la TeteTalkRecorder-unsigned.ipa
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TeteTalkRecorder-unsigned-ipa
+          path: TeteTalkRecorder-unsigned.ipa
+
+      - name: Publish IPA to release "recorder-ipa-latest"
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: recorder-ipa-latest
+          name: TeteTalkRecorder unsigned IPA (latest build)
+          prerelease: true
+          files: TeteTalkRecorder-unsigned.ipa
